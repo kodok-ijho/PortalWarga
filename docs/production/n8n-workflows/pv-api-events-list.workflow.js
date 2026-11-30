@@ -278,6 +278,10 @@ const buildEventList = node({
         "const assignmentMap = new Map(activeAssignments.map((row) => [row.event_id, row]));\n" +
         "const canViewAll = actorRole === 'admin' || actorRole === 'bendahara';\n" +
         "const canManageMaster = actorRole === 'admin' || actorRole === 'bendahara';\n" +
+        "function isEventOpenToWarga(event) {\n" +
+        "  const st = String(event?.status || 'active');\n" +
+        "  return !event?.deleted_at && Boolean(event?.is_finance_viewable_by_warga) && (st === 'active' || st === 'completed');\n" +
+        "}\n" +
         "function normalizeEvent(event) {\n" +
         "  const id = event.id;\n" +
         "  const eventCode = event.event_code || (id ? 'EVT-' + String(id).replace(/-/g, '').toUpperCase() : null);\n" +
@@ -285,7 +289,9 @@ const buildEventList = node({
         "  const status = event.status || 'active';\n" +
         "  const assignment = assignmentMap.get(id) || null;\n" +
         "  const assignmentRole = assignment?.assignment_role || null;\n" +
-        "  const canView = canViewAll || Boolean(assignment);\n" +
+        "  const isPublicFinance = isEventOpenToWarga(event);\n" +
+        "  const isHiddenDraftForWarga = actorRole === 'warga' && status === 'draft';\n" +
+        "  const canView = !isHiddenDraftForWarga && (canViewAll || Boolean(assignment) || isPublicFinance);\n" +
         "  const canManageFinance = canViewAll || assignmentRole === 'event_treasurer';\n" +
         "  const canManageEvent = canManageMaster;\n" +
         "  return {\n" +
@@ -296,6 +302,11 @@ const buildEventList = node({
         "    event_date: event.event_date ?? null,\n" +
         "    end_date: event.end_date ?? null,\n" +
         "    location: event.location ?? null,\n" +
+        "    documentation_url: event.documentation_url ?? null,\n" +
+        "    has_house_target: Boolean(event.has_house_target),\n" +
+        "    house_target_amount: event.house_target_amount !== null && event.house_target_amount !== undefined ? Number(event.house_target_amount) : null,\n" +
+        "    is_finance_viewable_by_warga: Boolean(event.is_finance_viewable_by_warga),\n" +
+        "    is_public_finance: isPublicFinance,\n" +
         "    status,\n" +
         "    deleted_at: deletedAt,\n" +
         "    created_at: event.created_at ?? null,\n" +
@@ -308,18 +319,23 @@ const buildEventList = node({
         "  };\n" +
         "}\n" +
         "const visibleEvents = eventRows\n" +
-        "  .filter((event) => event && (includeDeleted || !event.deleted_at))\n" +
+        "  .filter((event) => event && event.id && (includeDeleted || !event.deleted_at))\n" +
         "  .filter((event) => statusFilter.length === 0 || statusFilter.includes(String(event.status || 'active')))\n" +
-        "  .filter((event) => canViewAll || assignmentMap.has(event.id))\n" +
+        "  .filter((event) => {\n" +
+        "    const st = String(event.status || 'active');\n" +
+        "    if (actorRole === 'warga' && st === 'draft') return false;\n" +
+        "    return canViewAll || assignmentMap.has(event.id) || isEventOpenToWarga(event);\n" +
+        "  })\n" +
         "  .map(normalizeEvent)\n" +
         "  .sort((a, b) => String(b.event_date || '').localeCompare(String(a.event_date || '')) || String(a.title || '').localeCompare(String(b.title || '')));\n" +
+        "const hasPublicFinanceEvents = visibleEvents.some((e) => e.is_public_finance);\n" +
         "const response = {\n" +
         "  ok: true,\n" +
         "  data: {\n" +
         "    events: visibleEvents,\n" +
         "    access: {\n" +
-        "      global: { role: actorRole, can_view_all_events: canViewAll, can_manage_master_event: canManageMaster, can_manage_general_finance: canViewAll },\n" +
-        "      events: visibleEvents.map((event) => ({ event_id: event.id, can_view: event.can_view, can_manage_finance: event.can_manage_finance, can_manage_event: event.can_manage_event, assignment_role: event.assignment_role }))\n" +
+        "      global: { role: actorRole, can_view_all_events: canViewAll, can_manage_master_event: canManageMaster, can_manage_general_finance: canViewAll, has_public_finance_events: hasPublicFinanceEvents, can_access_events_menu: canViewAll || actorRole === 'pengurus' || visibleEvents.length > 0 },\n" +
+        "      events: visibleEvents.map((event) => ({ event_id: event.id, can_view: event.can_view, can_manage_finance: event.can_manage_finance, can_manage_event: event.can_manage_event, assignment_role: event.assignment_role, is_assigned: event.is_assigned, is_public_finance: event.is_public_finance }))\n" +
         "    }\n" +
         "  },\n" +
         "  error: null,\n" +

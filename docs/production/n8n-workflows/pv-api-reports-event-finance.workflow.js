@@ -54,7 +54,6 @@ const extractBearerToken = node({
         "return [{ json: { tokenPresent: true, token: match[1].trim(), request_id: requestId, timestamp: now, payload: body } }];",
     },
   },
-  output: [{ tokenPresent: true, token: 'jwt', request_id: 'sample', timestamp: '2026-08-01T00:00:00.000Z', payload: {} }],
 });
 
 const tokenPresent = ifElse({
@@ -70,7 +69,6 @@ const tokenPresent = ifElse({
       },
     },
   },
-  output: [{ tokenPresent: true }],
 });
 
 const verifyAppJwt = node({
@@ -83,17 +81,10 @@ const verifyAppJwt = node({
     parameters: {
       operation: 'verify',
       token: expr('{{ $json.token }}'),
-      options: {
-        complete: false,
-        ignoreExpiration: false,
-        ignoreNotBefore: false,
-        clockTolerance: 30,
-        algorithm: 'HS256',
-      },
+      options: { complete: false, ignoreExpiration: false, ignoreNotBefore: false, clockTolerance: 30, algorithm: 'HS256' },
     },
     credentials: { jwtAuth: newCredential('PV App JWT') },
   },
-  output: [{ sub: '00000000-0000-4000-8000-000000000001', iss: 'portal-palm-village', aud: 'portal-palm-village-web' }],
 });
 
 const validateAppClaims = node({
@@ -125,7 +116,6 @@ const validateAppClaims = node({
         "return [{ json: { claimsValid: true, request_id: requestId, timestamp: now, sub: payload.sub, email: payload.email ?? null, role: payload.role ?? null, unit_id: payload.unit_id ?? null, approval_status: payload.approval_status ?? null } }];",
     },
   },
-  output: [{ claimsValid: true, request_id: 'sample', sub: '00000000-0000-4000-8000-000000000001' }],
 });
 
 const claimsValid = ifElse({
@@ -141,7 +131,6 @@ const claimsValid = ifElse({
       },
     },
   },
-  output: [{ claimsValid: true }],
 });
 
 const fetchActorProfile = node({
@@ -163,7 +152,6 @@ const fetchActorProfile = node({
     },
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
-  output: [{ id: '00000000-0000-4000-8000-000000000001', email: 'admin@example.invalid', role: 'admin', approval_status: 'approved', is_active: true }],
 });
 
 const authorizeActor = node({
@@ -182,8 +170,6 @@ const authorizeActor = node({
         "try { requestId = $items('Validate App Claims', 0, 0)?.[0]?.json?.request_id || null; } catch (error) {}\n" +
         "requestId = requestId || 'reports_event_finance_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);\n" +
         "const payload = $items('Extract Bearer Token', 0, 0)?.[0]?.json?.payload ?? {};\n" +
-        "const minimumRole = 'warga';\n" +
-        "const rank = { warga: 10, pengurus: 20, bendahara: 30, admin: 40 };\n" +
         "function failure(statusCode, code, message, details = {}) {\n" +
         "  return { authorized: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: requestId, timestamp: now } } };\n" +
         "}\n" +
@@ -194,7 +180,6 @@ const authorizeActor = node({
         "return [{ json: { authorized: true, request_id: requestId, timestamp: now, actor: { id: profile.id, email: profile.email, role: profile.role }, eventId: payload.event_id, payload } }];",
     },
   },
-  output: [{ authorized: true, request_id: 'sample', actor: { id: '00000000-0000-4000-8000-000000000001', email: 'admin@example.invalid', role: 'admin' }, eventId: '0000', payload: {} }],
 });
 
 const actorAuthorized = ifElse({
@@ -210,7 +195,6 @@ const actorAuthorized = ifElse({
       },
     },
   },
-  output: [{ authorized: true }],
 });
 
 const fetchEvent = node({
@@ -232,7 +216,6 @@ const fetchEvent = node({
     },
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
-  output: [{ id: '00000000-0000-4000-8000-000000000010', title: 'Event Sample' }],
 });
 
 const fetchAssignments = node({
@@ -241,6 +224,7 @@ const fetchAssignments = node({
   config: {
     name: 'Fetch Assignments',
     position: [2660, 40],
+    executeOnce: true,
     alwaysOutputData: true,
     parameters: {
       resource: 'row',
@@ -249,15 +233,10 @@ const fetchAssignments = node({
       returnAll: true,
       filterType: 'manual',
       matchType: 'allFilters',
-      filters: { conditions: [
-        { keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') },
-        { keyName: 'profile_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.actor.id }}') },
-        { keyName: 'revoked_at', condition: 'is.empty', keyValue: '' }
-      ] },
+      filters: { conditions: [{ keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') }] },
     },
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
-  output: [{ id: '00000000-0000-4000-8000-000000000100', event_id: '00000000-0000-4000-8000-000000000010', assignment_role: 'event_treasurer' }],
 });
 
 const fetchIncomes = node({
@@ -266,6 +245,7 @@ const fetchIncomes = node({
   config: {
     name: 'Fetch Incomes',
     position: [2660, 200],
+    executeOnce: true,
     alwaysOutputData: true,
     parameters: {
       resource: 'row',
@@ -274,15 +254,10 @@ const fetchIncomes = node({
       returnAll: true,
       filterType: 'manual',
       matchType: 'allFilters',
-      filters: { conditions: [
-        { keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') },
-        { keyName: 'scope', condition: 'eq', keyValue: 'event' },
-        { keyName: 'deleted_at', condition: 'is.empty', keyValue: '' }
-      ] },
+      filters: { conditions: [{ keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') }, { keyName: 'scope', condition: 'eq', keyValue: 'event' }] },
     },
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
-  output: [{ id: '00000000-0000-4000-8000-000000000020', scope: 'event', amount: 1500000, income_date: '2026-08-01' }],
 });
 
 const fetchExpenses = node({
@@ -291,6 +266,7 @@ const fetchExpenses = node({
   config: {
     name: 'Fetch Expenses',
     position: [2660, 360],
+    executeOnce: true,
     alwaysOutputData: true,
     parameters: {
       resource: 'row',
@@ -299,15 +275,66 @@ const fetchExpenses = node({
       returnAll: true,
       filterType: 'manual',
       matchType: 'allFilters',
-      filters: { conditions: [
-        { keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') },
-        { keyName: 'scope', condition: 'eq', keyValue: 'event' },
-        { keyName: 'deleted_at', condition: 'is.empty', keyValue: '' }
-      ] },
+      filters: { conditions: [{ keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') }, { keyName: 'scope', condition: 'eq', keyValue: 'event' }] },
     },
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
-  output: [{ id: '00000000-0000-4000-8000-000000000030', scope: 'event', amount: 800000, expense_date: '2026-08-01' }],
+});
+
+const fetchUnits = node({
+  type: 'n8n-nodes-base.supabase',
+  version: 1,
+  config: {
+    name: 'Fetch Units',
+    position: [2940, -120],
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: { resource: 'row', operation: 'getAll', tableId: 'units', returnAll: true, filterType: 'none' },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const fetchProfiles = node({
+  type: 'n8n-nodes-base.supabase',
+  version: 1,
+  config: {
+    name: 'Fetch Approved Profiles',
+    position: [2940, 80],
+    executeOnce: true,
+    alwaysOutputData: true,
+    parameters: {
+      resource: 'row',
+      operation: 'getAll',
+      tableId: 'profiles',
+      returnAll: true,
+      filterType: 'manual',
+      matchType: 'allFilters',
+      filters: { conditions: [{ keyName: 'approval_status', condition: 'eq', keyValue: 'approved' }] },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const fetchUnitTargets = node({
+  type: 'n8n-nodes-base.supabase',
+  version: 1,
+  config: {
+    name: 'Fetch Event Unit Targets',
+    position: [2940, 260],
+    executeOnce: true,
+    alwaysOutputData: true,
+    continueOnFail: true,
+    parameters: {
+      resource: 'row',
+      operation: 'getAll',
+      tableId: 'event_unit_targets',
+      returnAll: true,
+      filterType: 'manual',
+      matchType: 'allFilters',
+      filters: { conditions: [{ keyName: 'event_id', condition: 'eq', keyValue: expr('{{ $items("Authorize Actor", 0, 0)[0].json.eventId }}') }] },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
 });
 
 const buildReportResponse = node({
@@ -315,80 +342,292 @@ const buildReportResponse = node({
   version: 2,
   config: {
     name: 'Build Report Response',
-    position: [2940, -20],
+    position: [3240, -20],
     parameters: {
       mode: 'runOnceForAllItems',
       language: 'javaScript',
-      jsCode:
-        "const actor = $items('Authorize Actor', 0, 0)?.[0]?.json?.actor ?? {};\n" +
-        "const payload = $items('Authorize Actor', 0, 0)?.[0]?.json?.payload ?? {};\n" +
-        "const requestId = $items('Authorize Actor', 0, 0)?.[0]?.json?.request_id || 'reports_event_finance_' + Date.now();\n" +
-        "const now = new Date().toISOString();\n" +
-        "const event = $items('Fetch Event', 0, 0)?.[0]?.json ?? null;\n" +
-        "const assignments = $items('Fetch Assignments', 0, 0).map(i => i.json || {});\n" +
-        "function failure(statusCode, code, message, details = {}) {\n" +
-        "  return { ok: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: requestId, timestamp: now } } };\n" +
-        "}\n" +
-        "if (!event || !event.id || event.deleted_at) {\n" +
-        "  return [{ json: failure(404, 'NOT_FOUND', 'Event tidak ditemukan.') }];\n" +
-        "}\n" +
-        "const canManageGeneral = actor.role === 'admin' || actor.role === 'bendahara';\n" +
-        "if (!canManageGeneral) {\n" +
-        "  const hasAccess = assignments.some(a => a.assignment_role === 'event_leader' || a.assignment_role === 'event_treasurer' || a.assignment_role === 'coordinator_member');\n" +
-        "  if (!hasAccess) {\n" +
-        "    return [{ json: failure(403, 'FORBIDDEN', 'Anda tidak berhak melihat laporan keuangan event ini.') }];\n" +
-        "  }\n" +
-        "}\n" +
-        "const incomes = $items('Fetch Incomes', 0, 0).map(i => i.json || {}).filter(i => i.id);\n" +
-        "const expenses = $items('Fetch Expenses', 0, 0).map(i => i.json || {}).filter(i => i.id);\n" +
-        "const filterFrom = payload.from ? new Date(payload.from) : null;\n" +
-        "const filterTo = payload.to ? new Date(payload.to) : null;\n" +
-        "const filterCategory = payload.category;\n" +
-        "const filteredIncomes = incomes.filter(i => {\n" +
-        "  if (filterCategory && i.category !== filterCategory) return false;\n" +
-        "  const d = new Date(i.income_date);\n" +
-        "  if (filterFrom && d < filterFrom) return false;\n" +
-        "  if (filterTo && d > filterTo) return false;\n" +
-        "  return true;\n" +
-        "});\n" +
-        "const filteredExpenses = expenses.filter(e => {\n" +
-        "  if (filterCategory && e.category !== filterCategory) return false;\n" +
-        "  const d = new Date(e.expense_date);\n" +
-        "  if (filterFrom && d < filterFrom) return false;\n" +
-        "  if (filterTo && d > filterTo) return false;\n" +
-        "  return true;\n" +
-        "});\n" +
-        "let totalIncome = 0;\n" +
-        "filteredIncomes.forEach(i => totalIncome += Number(i.amount || 0));\n" +
-        "let totalExpense = 0;\n" +
-        "filteredExpenses.forEach(e => totalExpense += Number(e.amount || 0));\n" +
-        "const response = {\n" +
-        "  ok: true,\n" +
-        "  data: {\n" +
-        "    report: {\n" +
-        "      event: event,\n" +
-        "      totalIncome,\n" +
-        "      totalExpense,\n" +
-        "      net: totalIncome - totalExpense,\n" +
-        "      transactionCount: filteredIncomes.length + filteredExpenses.length,\n" +
-        "      incomes: filteredIncomes.sort((a,b) => new Date(b.income_date) - new Date(a.income_date)),\n" +
-        "      expenses: filteredExpenses.sort((a,b) => new Date(b.expense_date) - new Date(a.expense_date))\n" +
-        "    }\n" +
-        "  },\n" +
-        "  error: null,\n" +
-        "  meta: { request_id: requestId, timestamp: now },\n" +
-        "};\n" +
-        "return [{ json: { ok: true, statusCode: 200, response } }];",
+      jsCode: `const actor = $items('Authorize Actor', 0, 0)?.[0]?.json?.actor ?? {};
+const payload = $items('Authorize Actor', 0, 0)?.[0]?.json?.payload ?? {};
+const requestId = $items('Authorize Actor', 0, 0)?.[0]?.json?.request_id || 'reports_event_finance_' + Date.now();
+const now = new Date().toISOString();
+const event = $items('Fetch Event', 0, 0)?.[0]?.json ?? null;
+const dedupeById = (arr) => Array.from(new Map(arr.filter(item => item && item.id).map(item => [item.id, item])).values());
+const allAssignments = dedupeById($items('Fetch Assignments', 0, 0).map(i => i.json || {})).filter(a => !a.revoked_at);
+const myAssignments = allAssignments.filter(a => a.profile_id === actor.id);
+
+function failure(statusCode, code, message, details = {}) {
+  return { ok: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: requestId, timestamp: now } } };
+}
+if (!event || !event.id || event.deleted_at) {
+  return [{ json: failure(404, 'NOT_FOUND', 'Event tidak ditemukan.') }];
+}
+const canManageGeneral = actor.role === 'admin' || actor.role === 'bendahara';
+const eventStatus = String(event.status || 'active');
+const isHiddenDraftForWarga = actor.role === 'warga' && eventStatus === 'draft';
+const isAssigned = myAssignments.some(a => ['event_leader', 'event_treasurer', 'coordinator_member'].includes(a.assignment_role));
+const isPublicFinance = Boolean(event.is_finance_viewable_by_warga) && (eventStatus === 'active' || eventStatus === 'completed');
+if (isHiddenDraftForWarga || (!canManageGeneral && !isAssigned && !isPublicFinance)) {
+  return [{ json: failure(403, 'FORBIDDEN', 'Anda tidak berhak melihat laporan keuangan event ini.') }];
+}
+
+function parseStatus(income) {
+  const desc = String(income?.description || '');
+  if (desc.includes('[STATUS:rejected]') || income?.status === 'rejected') return 'rejected';
+  if (desc.includes('[STATUS:pending_verification]') || income?.status === 'pending_verification') return 'pending_verification';
+  return 'verified';
+}
+
+const incomesRaw = dedupeById($items('Fetch Incomes', 0, 0).map(i => i.json || {})).filter(i => !i.deleted_at);
+const incomes = incomesRaw.map(i => {
+  const st = parseStatus(i);
+  const matchReason = String(i.description || '').match(/\\[REASON:([^\\]]+)\\]/);
+  return { ...i, status: st, rejection_reason: i.rejection_reason || (matchReason ? matchReason[1] : null) };
+});
+const expenses = dedupeById($items('Fetch Expenses', 0, 0).map(i => i.json || {})).filter(e => !e.deleted_at);
+const units = $items('Fetch Units', 0, 0).map(i => i.json || {}).filter(u => u.id && u.id !== 5 && u.block !== 'Z_DEMO' && !String(u.unit_number || '').includes('DEMO_HIDDEN'));
+const profiles = $items('Fetch Approved Profiles', 0, 0).map(i => i.json || {}).filter(p => p.id);
+const targetRows = $items('Fetch Event Unit Targets', 0, 0).map(i => i.json || {}).filter(t => t.id && t.unit_id != null);
+
+const profileMap = new Map(profiles.map(p => [p.id, p]));
+const leaderAssign = allAssignments.find(a => a.assignment_role === 'event_leader');
+const treasurerAssigns = allAssignments.filter(a => a.assignment_role === 'event_treasurer');
+const committee = {
+  leader_name: leaderAssign ? (profileMap.get(leaderAssign.profile_id)?.full_name || 'Terdaftar') : null,
+  treasurer_names: treasurerAssigns.map(t => profileMap.get(t.profile_id)?.full_name || 'Terdaftar'),
+};
+
+const collator = new Intl.Collator('id-ID', { numeric: true, sensitivity: 'base' });
+const seenHouseKeys = new Set();
+const normalizedUnits = [];
+const sortedUnits = [...units].sort((a, b) => {
+  const bc = collator.compare(String(a.block || '').trim(), String(b.block || '').trim());
+  if (bc !== 0) return bc;
+  const uc = collator.compare(String(a.unit_number || '').trim(), String(b.unit_number || '').trim());
+  if (uc !== 0) return uc;
+  return Number(a.id) - Number(b.id);
+});
+for (const u of sortedUnits) {
+  const block = String(u.block || '').trim();
+  const unitNumber = String(u.unit_number || '').trim();
+  const key = block.toUpperCase() + '_' + unitNumber.toUpperCase();
+  if (seenHouseKeys.has(key)) continue;
+  seenHouseKeys.add(key);
+  const unitProfiles = profiles.filter(p => String(p.unit_id) === String(u.id) && p.full_name);
+  let chosen = unitProfiles.find(r => r.is_active && r.approval_status === 'approved' && !/test|uji coba/i.test(r.full_name || ''));
+  if (!chosen) chosen = unitProfiles.find(r => r.is_active && !/test|uji coba/i.test(r.full_name || ''));
+  if (!chosen) chosen = unitProfiles.find(r => !/test|uji coba/i.test(r.full_name || '')) || unitProfiles[0] || null;
+  const houseLabel = block && unitNumber ? (block + ' no ' + unitNumber) : (block || unitNumber || ('Unit ' + u.id));
+  normalizedUnits.push({
+    unit_id: Number(u.id),
+    block,
+    unit_number: unitNumber,
+    is_occupied: u.is_occupied !== false,
+    house_label: houseLabel,
+    occupant_name: chosen?.full_name?.trim() || '',
+    label_no: (block + ' no ' + unitNumber).toLowerCase(),
+    label_dash: (block + '-' + unitNumber).toLowerCase(),
+  });
+}
+
+function resolveUnitId(income) {
+  if (income.unit_id !== undefined && income.unit_id !== null && income.unit_id !== '') {
+    const uid = Number(income.unit_id);
+    if (normalizedUnits.some(u => u.unit_id === uid)) return uid;
+  }
+  const src = String(income.source_name || '').trim().toLowerCase();
+  if (!src) return null;
+  const matched = normalizedUnits.filter(u =>
+    src === u.label_no || src === u.label_dash || src.endsWith(' - ' + u.label_no) || src.endsWith(' - ' + u.label_dash)
+  );
+  return matched.length === 1 ? matched[0].unit_id : null;
+}
+
+const paidByUnit = new Map();
+const pendingByUnit = new Map();
+const countByUnit = new Map();
+const lastPaidByUnit = new Map();
+let totalOtherIncome = 0;
+
+for (const inc of incomes) {
+  if (inc.status === 'rejected') continue;
+  const uid = resolveUnitId(inc);
+  const amt = Number(inc.amount || 0);
+  if (inc.status === 'pending_verification') {
+    if (uid !== null) pendingByUnit.set(uid, (pendingByUnit.get(uid) || 0) + amt);
+    continue;
+  }
+  if (uid === null) {
+    totalOtherIncome += amt;
+  } else {
+    paidByUnit.set(uid, (paidByUnit.get(uid) || 0) + amt);
+    countByUnit.set(uid, (countByUnit.get(uid) || 0) + 1);
+    const prevDate = lastPaidByUnit.get(uid);
+    if (!prevDate || String(inc.income_date || '') > String(prevDate)) lastPaidByUnit.set(uid, inc.income_date || null);
+  }
+}
+
+const hasHouseTarget = Boolean(event.has_house_target);
+const defaultTarget = hasHouseTarget ? Number(event.house_target_amount || 0) : 0;
+const overrideMap = new Map(targetRows.map(t => [Number(t.unit_id), t]));
+const rows = [];
+let totalHousePaid = 0;
+let targetedHouseCount = 0;
+let paidHouseCount = 0;
+let fullyPaidCount = 0;
+let partialCount = 0;
+let unpaidCount = 0;
+
+for (const u of normalizedUnits) {
+  const paidAmount = paidByUnit.get(u.unit_id) || 0;
+  const pendingAmount = pendingByUnit.get(u.unit_id) || 0;
+  const ov = overrideMap.get(u.unit_id) || null;
+  const hasCustomTarget = Boolean(ov);
+  const targetAmount = hasHouseTarget ? (ov ? Number(ov.target_amount || 0) : defaultTarget) : null;
+  const remainingAmount = hasHouseTarget ? Math.max(0, targetAmount - paidAmount) : null;
+  const excessAmount = hasHouseTarget ? Math.max(0, paidAmount - targetAmount) : 0;
+  if (paidAmount > 0) {
+    totalHousePaid += paidAmount;
+    paidHouseCount += 1;
+  }
+  let status = 'paid';
+  if (hasHouseTarget) {
+    if (targetAmount === 0 && paidAmount === 0) {
+      status = 'excluded';
+    } else {
+      if (targetAmount > 0) targetedHouseCount += 1;
+      if (paidAmount >= targetAmount && targetAmount > 0) {
+        status = excessAmount > 0 ? 'overpaid' : 'paid';
+        fullyPaidCount += 1;
+      } else if (paidAmount > 0) {
+        status = 'partial';
+        partialCount += 1;
+      } else {
+        status = 'unpaid';
+        unpaidCount += 1;
+      }
+    }
+  }
+  const includeRow = hasHouseTarget ? (paidAmount > 0 || pendingAmount > 0 || (targetAmount !== null && targetAmount > 0)) : (paidAmount > 0 || pendingAmount > 0);
+  if (!includeRow) continue;
+  rows.push({
+    unit_id: u.unit_id,
+    block: u.block,
+    unit_number: u.unit_number,
+    is_occupied: u.is_occupied,
+    house_label: u.house_label,
+    occupant_name: u.occupant_name,
+    target_amount: targetAmount,
+    has_custom_target: hasCustomTarget,
+    target_notes: ov?.notes ?? null,
+    paid_amount: paidAmount,
+    pending_amount: pendingAmount,
+    remaining_amount: remainingAmount,
+    excess_amount: excessAmount,
+    payment_count: countByUnit.get(u.unit_id) || 0,
+    last_paid_at: lastPaidByUnit.get(u.unit_id) || null,
+    status,
+  });
+}
+
+const filterFrom = payload.from ? new Date(payload.from) : null;
+const filterTo = payload.to ? new Date(payload.to) : null;
+const filterCategory = payload.category;
+const filteredIncomes = incomes.filter(i => {
+  if (filterCategory && i.category !== filterCategory) return false;
+  const d = new Date(i.income_date);
+  if (filterFrom && d < filterFrom) return false;
+  if (filterTo && d > filterTo) return false;
+  return true;
+});
+const filteredExpenses = expenses.filter(e => {
+  if (filterCategory && e.category !== filterCategory) return false;
+  const d = new Date(e.expense_date);
+  if (filterFrom && d < filterFrom) return false;
+  if (filterTo && d > filterTo) return false;
+  return true;
+});
+
+let actorProfile = {};
+try { actorProfile = $items('Fetch Actor Profile', 0, 0)?.[0]?.json ?? {}; } catch (e) {}
+const actorId = actorProfile.id || actor.id || null;
+const actorEmail = String(actorProfile.email || actor.email || '').trim().toLowerCase();
+const accessibleUnitIdSet = new Set();
+if (actorProfile.unit_id != null && actorProfile.unit_id !== '') {
+  const uid = Number(actorProfile.unit_id);
+  if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
+}
+for (const u of units) {
+  if (!u || !u.id) continue;
+  if (actorId && u.owner_id && String(u.owner_id) === String(actorId)) {
+    accessibleUnitIdSet.add(Number(u.id));
+  }
+}
+for (const p of profiles) {
+  if (!p || p.unit_id == null || p.unit_id === '') continue;
+  if (p.approval_status === 'rejected') continue;
+  const isActiveResident = p.is_active !== false;
+  const isOwnerRole = String(p.occupancy_status || '').startsWith('owner_');
+  if (!isActiveResident && !isOwnerRole) continue;
+  const pEmail = String(p.email || '').trim().toLowerCase();
+  if ((actorId && String(p.id) === String(actorId)) || (actorEmail && pEmail === actorEmail)) {
+    const uid = Number(p.unit_id);
+    if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
+  }
+}
+const accessibleUnitIds = Array.from(accessibleUnitIdSet);
+
+const verifiedIncomes = filteredIncomes.filter(i => i.status === 'verified');
+const pendingIncome = filteredIncomes.filter(i => i.status === 'pending_verification').reduce((sum, i) => sum + Number(i.amount || 0), 0);
+const totalIncome = verifiedIncomes.reduce((sum, i) => sum + Number(i.amount || 0), 0);
+const totalExpense = filteredExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+
+const response = {
+  ok: true,
+  data: {
+    report: {
+      event: {
+        ...event,
+        has_house_target: hasHouseTarget,
+        house_target_amount: hasHouseTarget ? defaultTarget : null,
+        is_finance_viewable_by_warga: Boolean(event.is_finance_viewable_by_warga),
+      },
+      committee,
+      accessible_unit_ids: accessibleUnitIds,
+      unitTargets: targetRows,
+      houseSummary: {
+        has_house_target: hasHouseTarget,
+        default_target_amount: hasHouseTarget ? defaultTarget : null,
+        total_house_paid: totalHousePaid,
+        total_other_income: totalOtherIncome,
+        paid_house_count: paidHouseCount,
+        targeted_house_count: targetedHouseCount,
+        fully_paid_count: fullyPaidCount,
+        partial_count: partialCount,
+        unpaid_count: unpaidCount,
+        rows,
+      },
+      totalIncome,
+      pendingIncome,
+      totalExpense,
+      net: totalIncome - totalExpense,
+      transactionCount: verifiedIncomes.length + filteredExpenses.length,
+      incomes: filteredIncomes.sort((a, b) => new Date(b.income_date) - new Date(a.income_date)),
+      expenses: filteredExpenses.sort((a, b) => new Date(b.expense_date) - new Date(a.expense_date)),
     },
   },
-  output: [{ ok: true, statusCode: 200, response: { ok: true, data: { report: {} }, error: null, meta: { request_id: 'sample', timestamp: '2026-08-01T00:00:00.000Z' } } }],
+  error: null,
+  meta: { request_id: requestId, timestamp: now },
+};
+return [{ json: { ok: true, statusCode: 200, response } }];`,
+    },
+  },
 });
 
 const reportValid = ifElse({
   version: 2.3,
   config: {
     name: 'Report Valid?',
-    position: [3220, -20],
+    position: [3520, -20],
     parameters: {
       conditions: {
         options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 },
@@ -397,7 +636,6 @@ const reportValid = ifElse({
       },
     },
   },
-  output: [{ ok: true }],
 });
 
 const respondReport = node({
@@ -405,12 +643,8 @@ const respondReport = node({
   version: 1.5,
   config: {
     name: 'Respond Report',
-    position: [3500, -20],
-    parameters: {
-      respondWith: 'json',
-      responseBody: expr('{{ $json.response }}'),
-      options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders },
-    },
+    position: [3800, -20],
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders } },
   },
 });
 
@@ -419,12 +653,8 @@ const respondReportError = node({
   version: 1.5,
   config: {
     name: 'Respond Report Error',
-    position: [3500, 160],
-    parameters: {
-      respondWith: 'json',
-      responseBody: expr('{{ $json.response }}'),
-      options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders },
-    },
+    position: [3800, 160],
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders } },
   },
 });
 
@@ -434,11 +664,7 @@ const respondAuthError = node({
   config: {
     name: 'Respond Auth Error',
     position: [1000, 280],
-    parameters: {
-      respondWith: 'json',
-      responseBody: expr('{{ $json.response }}'),
-      options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders },
-    },
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders } },
   },
 });
 
@@ -448,11 +674,7 @@ const respondClaimError = node({
   config: {
     name: 'Respond Claim Error',
     position: [1820, 200],
-    parameters: {
-      respondWith: 'json',
-      responseBody: expr('{{ $json.response }}'),
-      options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders },
-    },
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders } },
   },
 });
 
@@ -462,11 +684,7 @@ const respondForbidden = node({
   config: {
     name: 'Respond Forbidden',
     position: [2660, 520],
-    parameters: {
-      respondWith: 'json',
-      responseBody: expr('{{ $json.response }}'),
-      options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders },
-    },
+    parameters: { respondWith: 'json', responseBody: expr('{{ $json.response }}'), options: { responseCode: expr('{{ $json.statusCode }}'), responseHeaders: jsonHeaders } },
   },
 });
 
@@ -474,5 +692,5 @@ export default workflow('pv-api-reports-event-finance', 'PV API - Reports Event 
   .add(reportWebhook)
   .to(extractBearerToken)
   .to(tokenPresent
-    .onTrue(verifyAppJwt.to(validateAppClaims).to(claimsValid.onTrue(fetchActorProfile.to(authorizeActor).to(actorAuthorized.onTrue(fetchEvent.to(fetchAssignments.to(fetchIncomes.to(fetchExpenses.to(buildReportResponse.to(reportValid.onTrue(respondReport).onFalse(respondReportError))))))).onFalse(respondForbidden))).onFalse(respondClaimError)))
+    .onTrue(verifyAppJwt.to(validateAppClaims).to(claimsValid.onTrue(fetchActorProfile.to(authorizeActor).to(actorAuthorized.onTrue(fetchEvent.to(fetchAssignments.to(fetchIncomes.to(fetchExpenses.to(fetchUnits.to(fetchProfiles.to(fetchUnitTargets.to(buildReportResponse.to(reportValid.onTrue(respondReport).onFalse(respondReportError)))))))))).onFalse(respondForbidden))).onFalse(respondClaimError)))
     .onFalse(respondAuthError));

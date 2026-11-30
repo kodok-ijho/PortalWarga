@@ -193,7 +193,9 @@ export default function Header() {
                 ? [{ to: `/events/${eventAccess.events[0].event_id}`, label: 'Event Saya', icon: AiOutlineCalendar, desc: 'Laporan keuangan event' }]
                 : []),
             ]
-          : []),
+          : (eventAccess?.events?.length > 0
+            ? [{ to: '/events', label: 'Keuangan Event', icon: AiOutlineCalendar, desc: 'Laporan keuangan berjalan event' }]
+            : [])),
       ],
     },
     {

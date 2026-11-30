@@ -1766,21 +1766,35 @@ export async function fetchEventDetail(token, eventId) {
 
 export async function createEvent(token, payload) {
   if (IS_DEMO) {
-    // Demo mode remains read-only for the event fixture; production is the
-    // source of truth for event creation and assignment changes.
-    return { ...payload, id: `demo-event-${Date.now()}` };
+    const mock = await getEventMockData();
+    return mock.createDemoEvent(payload);
   }
   const result = await portalApiPost('/events/create', { token, body: payload });
   return result?.event || result;
 }
 
 export async function updateEvent(token, eventId, payload) {
-  if (IS_DEMO) return { id: eventId, ...payload };
+  if (IS_DEMO) {
+    const mock = await getEventMockData();
+    return mock.updateDemoEvent(eventId, payload);
+  }
   const result = await portalApiPost('/events/update', {
     token,
     body: { event_id: eventId, ...payload },
   });
   return result?.event || result;
+}
+
+export async function upsertEventUnitTargets(token, { eventId, targets } = {}) {
+  if (IS_DEMO) {
+    const mock = await getEventMockData();
+    return mock.upsertDemoEventUnitTargets(eventId, targets);
+  }
+  const result = await portalApiPost('/events/targets/upsert', {
+    token,
+    body: { event_id: eventId, targets },
+  });
+  return result?.targets || [];
 }
 
 export async function deleteEvent(token, eventId) {
@@ -1844,6 +1858,19 @@ export async function fetchNonIplIncomes(token, filters = {}) {
   return result?.incomes || [];
 }
 
+function sanitizeUploadFields(fields = {}) {
+  const clean = {};
+  Object.entries(fields).forEach(([key, val]) => {
+    if (val === undefined) return;
+    if (val === null) {
+      clean[key] = '';
+      return;
+    }
+    clean[key] = val;
+  });
+  return clean;
+}
+
 export async function createNonIplIncome(token, { file, ...payload }) {
   if (IS_DEMO) {
     const mock = await getEventMockData();
@@ -1853,7 +1880,7 @@ export async function createNonIplIncome(token, { file, ...payload }) {
     return portalApiUpload('/incomes/create', {
       token,
       file,
-      fields: payload,
+      fields: sanitizeUploadFields(payload),
     });
   }
   return portalApiPost('/incomes/create', { token, body: payload });
@@ -1868,7 +1895,7 @@ export async function updateNonIplIncome(token, incomeId, { file, ...payload }) 
     return portalApiUpload('/incomes/update', {
       token,
       file,
-      fields: { income_id: incomeId, ...payload },
+      fields: sanitizeUploadFields({ income_id: incomeId, ...payload }),
     });
   }
   return portalApiPost('/incomes/update', {

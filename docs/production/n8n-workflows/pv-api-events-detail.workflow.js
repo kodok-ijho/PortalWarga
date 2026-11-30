@@ -153,17 +153,25 @@ if (!event) return [{ json: fail(404, 'NOT_FOUND', 'Event tidak ditemukan.') }];
 if (event.deleted_at && !(request.include_deleted && actor.role === 'admin')) return [{ json: fail(404, 'NOT_FOUND', 'Event tidak ditemukan.') }];
 const canViewAll = actor.role === 'admin' || actor.role === 'bendahara';
 const assignment = assignments.find((row) => row.event_id === event.id && row.profile_id === actor.id && !row.revoked_at) || null;
-if (!canViewAll && !assignment) return [{ json: fail(403, 'FORBIDDEN', 'Akun tidak memiliki akses ke event ini.', { event_id: event.id }) }];
+const eventStatus = String(event.status || 'active');
+const isHiddenDraftForWarga = actor.role === 'warga' && eventStatus === 'draft';
+const isPublicFinance = !event.deleted_at && Boolean(event.is_finance_viewable_by_warga) && (eventStatus === 'active' || eventStatus === 'completed');
+if (isHiddenDraftForWarga || (!canViewAll && !assignment && !isPublicFinance)) return [{ json: fail(403, 'FORBIDDEN', 'Akun tidak memiliki akses ke event ini.', { event_id: event.id }) }];
 const assignmentRole = assignment?.assignment_role ?? null;
 const result = {
   id: event.id,
   event_code: event.event_code || 'EVT-' + String(event.id).replace(/-/g, '').toUpperCase(),
   title: event.title || '', description: event.description ?? null,
   event_date: event.event_date ?? null, end_date: event.end_date ?? null, location: event.location ?? null,
+  documentation_url: event.documentation_url ?? null,
+  has_house_target: Boolean(event.has_house_target),
+  house_target_amount: event.house_target_amount !== null && event.house_target_amount !== undefined ? Number(event.house_target_amount) : null,
+  is_finance_viewable_by_warga: Boolean(event.is_finance_viewable_by_warga),
+  is_public_finance: isPublicFinance,
   status: event.status || 'active', deleted_at: event.deleted_at ?? null,
   created_at: event.created_at ?? null, updated_at: event.updated_at ?? null,
   can_view: true, can_manage_finance: canViewAll || assignmentRole === 'event_treasurer',
-  can_manage_event: actor.role === 'admin', assignment_role: assignmentRole, is_assigned: Boolean(assignment),
+  can_manage_event: canViewAll, assignment_role: assignmentRole, is_assigned: Boolean(assignment),
 };
 return [{ json: { statusCode: 200, response: { ok: true, data: { event: result }, error: null, meta: { request_id: request.request_id, timestamp: now } } } }];
 `, }, }, output: [{ statusCode: 200, response: { ok: true, data: { event: {} }, error: null, meta: { request_id: 'events_detail_sample' } } }] });

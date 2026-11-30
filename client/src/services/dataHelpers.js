@@ -192,7 +192,17 @@ export function canManageHouses(role, isReadOnly = false) {
 }
 
 export function canViewEvents(role) {
-  return hasMinRole(role, 'pengurus');
+  return ROLE_HIERARCHY.includes(role) || isAdminViewerRole(role);
+}
+
+export function canManageMasterEvent(role, isReadOnly = false) {
+  return (role === 'admin' || role === 'bendahara') && !isReadOnly && role !== 'admin_viewer';
+}
+
+export function canManageEventFinance(role, assignmentRole = null, isReadOnly = false) {
+  if (isReadOnly || role === 'admin_viewer') return false;
+  if (role === 'admin' || role === 'bendahara') return true;
+  return assignmentRole === 'event_treasurer';
 }
 
 export function canViewIncomes(role) {

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { AiOutlinePaperClip } from 'react-icons/ai';
+import { AiOutlineDownload, AiOutlinePaperClip } from 'react-icons/ai';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
+import EventUnitTargetsModal from '../components/EventUnitTargetsModal';
+import ProofPreviewModal from '../components/ProofPreviewModal';
 import {
   fetchEventDetail,
   fetchEventFinanceReport,
@@ -17,7 +19,22 @@ import {
   fetchUnits,
   fetchResidents,
 } from '../services/dataService';
-import { formatDate, formatRupiah } from '../services/dataHelpers';
+import {
+  canManageEventFinance,
+  canManageMasterEvent,
+  formatDate,
+  formatRupiah,
+} from '../services/dataHelpers';
+import {
+  buildEventHouseSummary,
+  buildHouseIncomeReceiptMap,
+  buildNormalizedUnits,
+  dedupeRecordsById,
+  getAccessibleUnitIdsForUser,
+  parseIncomeVerificationStatus,
+  stripStatusTags,
+} from '../services/eventFinanceHelpers';
+import { downloadEventReceipt } from '../utils/eventReceiptGenerator';
 import { compressImage } from '../utils/imageCompressor';
 
 const EMPTY_INCOME_FORM = {
@@ -39,10 +56,63 @@ const EMPTY_EXPENSE_FORM = {
 const ACCEPTED_FILE_TYPES = ['image/jpeg', 'image/png'];
 const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2 MB
 
+function escapeCsvCell(value) {
+  const str = String(value ?? '');
+  if (/[",\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function downloadCsv(filename, rows) {
+  const csvContent = '\uFEFF' + rows.map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function getHouseStatusBadge(row) {
+  switch (row.status) {
+    case 'overpaid':
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+          Lunas (+Lebih)
+        </span>
+      );
+    case 'paid':
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+          Lunas
+        </span>
+      );
+    case 'partial':
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+          Kurang
+        </span>
+      );
+    case 'unpaid':
+    default:
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-200">
+          Belum Bayar
+        </span>
+      );
+  }
+}
+
 export default function EventFinance() {
   const { eventId } = useParams();
-  const { role, profile, session } = useAuth();
+  const { role, profile, user, session, isReadOnly } = useAuth();
   const toast = useToast();
+  const token = session?.access_token;
+
   const [event, setEvent] = useState(null);
   const [report, setReport] = useState(null);
   const [access, setAccess] = useState(null);
@@ -54,6 +124,12 @@ export default function EventFinance() {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
+
+  // Rekap rumah filters
+  const [houseSearch, setHouseSearch] = useState('');
+  const [houseFilterMode, setHouseFilterMode] = useState('started'); // started | all | shortfall | paid
+  const [showTargetsModal, setShowTargetsModal] = useState(false);
+  const [proofPreviewState, setProofPreviewState] = useState(null);
 
   const [showIncomeForm, setShowIncomeForm] = useState(false);
   const [showExpenseForm, setShowExpenseForm] = useState(false);
@@ -73,6 +149,7 @@ export default function EventFinance() {
   const [existingExpenseReceipt, setExistingExpenseReceipt] = useState(null);
 
   const [sourceSelection, setSourceSelection] = useState('');
+  const [selectedUnitId, setSelectedUnitId] = useState(null);
   const [customSource, setCustomSource] = useState('');
 
   const [editingIncomeId, setEditingIncomeId] = useState(null);
@@ -83,123 +160,80 @@ export default function EventFinance() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [eventData, reportData, accessData, membersData, unitsData, residentsData] = await Promise.all([
-        fetchEventDetail(session?.access_token, eventId),
-        fetchEventFinanceReport(session?.access_token, { eventId }),
-        fetchMyEventAccess(session?.access_token, { role, profileId: profile?.id }),
-        fetchEventMembers(session?.access_token, eventId).catch(() => []),
-        fetchUnits(session?.access_token).catch(() => []),
-        fetchResidents(session?.access_token).catch(() => []),
+      const [eventData, reportData, accessData, unitsData, residentsData] = await Promise.all([
+        fetchEventDetail(token, eventId),
+        fetchEventFinanceReport(token, { eventId }),
+        fetchMyEventAccess(token, { role, profileId: profile?.id }),
+        fetchUnits(token).catch(() => []),
+        fetchResidents(token).catch(() => []),
       ]);
       setEvent(eventData);
       setReport(reportData);
       setAccess(accessData);
-      setMembers(Array.isArray(membersData) ? membersData.filter(m => !m.revoked_at) : []);
       setUnits(Array.isArray(unitsData) ? unitsData : []);
       setResidents(Array.isArray(residentsData) ? residentsData : []);
+
+      const currentAssign = (accessData?.events || []).find((item) => item.event_id === eventId);
+      const canFetchMembers =
+        role === 'admin'
+        || role === 'bendahara'
+        || role === 'admin_viewer'
+        || Boolean(currentAssign?.is_assigned || currentAssign?.assignment_role);
+
+      if (canFetchMembers) {
+        const membersData = await fetchEventMembers(token, eventId).catch(() => []);
+        setMembers(Array.isArray(membersData) ? membersData.filter((m) => !m.revoked_at) : []);
+      } else {
+        setMembers([]);
+      }
     } catch (error) {
       toast.error(error.message || 'Gagal mengambil laporan keuangan event.');
     } finally {
       setLoading(false);
     }
-  }, [eventId, profile?.id, role, session?.access_token, toast]);
+  }, [eventId, profile?.id, role, token, toast]);
 
   useEffect(() => { load(); }, [load]);
 
   // Transform units and residents into distinct sorted dropdown options per house
   const residentOptions = useMemo(() => {
-    const list = [];
-    const seenHouseKeys = new Set();
-
-    // 1. Filter valid units
-    const validUnits = (units || []).filter((u) => {
-      if (!u) return false;
-      if (u.id === 5) return false;
-      if (u.block === 'Z_DEMO') return false;
-      if (String(u.unit_number || '').includes('DEMO_HIDDEN')) return false;
-      return true;
-    });
-
-    // 2. Sort units naturally by block then unit_number
-    const sortedUnits = [...validUnits].sort((a, b) => {
-      const blockCompare = String(a.block || '').localeCompare(String(b.block || ''));
-      if (blockCompare !== 0) return blockCompare;
-      return String(a.unit_number || '').localeCompare(String(b.unit_number || ''), undefined, { numeric: true, sensitivity: 'base' });
-    });
-
-    // 3. Process each unit distinct by house key
-    sortedUnits.forEach((u) => {
-      const block = String(u.block || '').trim();
-      const unitNumber = String(u.unit_number || '').trim();
-      const houseLabel = block && unitNumber ? `${block} no ${unitNumber}` : (block || unitNumber || `Unit ${u.id}`);
-      const houseKey = `${block.toUpperCase()}_${unitNumber.toUpperCase()}`;
-
-      if (seenHouseKeys.has(houseKey)) return;
-      seenHouseKeys.add(houseKey);
-
-      // Find residents associated with this unit
-      const unitResidents = (residents || []).filter(
-        (r) => r && String(r.unit_id) === String(u.id) && r.full_name
-      );
-
-      // Priority 1: active + approved + non-test
-      let chosenResident = unitResidents.find(
-        (r) => r.is_active && r.approval_status === 'approved' && !/test|uji coba/i.test(r.full_name || '')
-      );
-
-      // Priority 2: active + non-test
-      if (!chosenResident) {
-        chosenResident = unitResidents.find(
-          (r) => r.is_active && !/test|uji coba/i.test(r.full_name || '')
-        );
-      }
-
-      // Priority 3: any non-test
-      if (!chosenResident) {
-        chosenResident = unitResidents.find(
-          (r) => !/test|uji coba/i.test(r.full_name || '')
-        );
-      }
-
-      // Priority 4: fallback to u._occupant if exists
-      const occupantNameFromUnit = u._occupant?.full_name ? String(u._occupant.full_name).trim() : '';
-
-      // Priority 5: any registered resident for this unit
-      if (!chosenResident && !occupantNameFromUnit && unitResidents.length > 0) {
-        chosenResident = unitResidents[0];
-      }
-
-      const occupantName = chosenResident?.full_name?.trim() || occupantNameFromUnit || '';
-
-      const displayLabel = occupantName
-        ? `[${houseLabel}] ${occupantName}`
-        : `[${houseLabel}] (Kosong / Belum terdata)`;
-
-      const value = occupantName
-        ? `${occupantName} - ${houseLabel}`
-        : houseLabel;
-
-      list.push({
-        id: u.id,
-        label: displayLabel,
-        value,
-        block: u.block || '',
-        unit_number: u.unit_number || '',
-        houseLabel,
-        name: occupantName || '',
-      });
-    });
-
-    return list;
+    return buildNormalizedUnits(units, residents).map((u) => ({
+      id: u.unit_id,
+      label: u.occupant_name
+        ? `[${u.house_label}] ${u.occupant_name}`
+        : `[${u.house_label}] (Kosong / Belum terdata)`,
+      value: u.occupant_name ? `${u.occupant_name} - ${u.house_label}` : u.house_label,
+      block: u.block,
+      unit_number: u.unit_number,
+      houseLabel: u.house_label,
+      name: u.occupant_name,
+    }));
   }, [residents, units]);
 
   const assignment = (access?.events || []).find((item) => item.event_id === eventId);
-  const canView = role === 'admin' || role === 'bendahara' || role === 'admin_viewer'
-    || Boolean(access?.global?.can_view_all_events) || Boolean(assignment?.can_view);
-  const canManageFinance = role === 'admin' || role === 'bendahara' || Boolean(access?.global?.can_manage_finance) || Boolean(assignment?.can_manage_finance);
+  const isPublicFinanceView =
+    Boolean(event?.is_finance_viewable_by_warga)
+    && (event?.status === 'active' || event?.status === 'completed');
+  const isHiddenDraftForWarga = role === 'warga' && String(event?.status || 'active') === 'draft';
+  const canView =
+    !isHiddenDraftForWarga && (
+      role === 'admin'
+      || role === 'bendahara'
+      || role === 'admin_viewer'
+      || Boolean(access?.global?.can_view_all_events)
+      || Boolean(assignment?.can_view)
+      || isPublicFinanceView
+    );
+  const canManageFinance = canManageEventFinance(role, assignment?.assignment_role, isReadOnly);
+  const canManageTargets = canManageMasterEvent(role, isReadOnly);
 
-  const leader = members.find(m => m.assignment_role === 'event_leader');
-  const treasurer = members.find(m => m.assignment_role === 'event_treasurer');
+  const leaderFromMembers = members.find((m) => m.assignment_role === 'event_leader');
+  const treasurersFromMembers = members.filter((m) => m.assignment_role === 'event_treasurer');
+  const leaderName = report?.committee?.leader_name || leaderFromMembers?.profile_name || null;
+  const treasurerNames =
+    (report?.committee?.treasurer_names && report.committee.treasurer_names.length > 0)
+      ? report.committee.treasurer_names
+      : treasurersFromMembers.map((t) => t.profile_name || 'Terdaftar');
 
   // File change handlers
   const handleIncomeFile = async (e) => {
@@ -300,6 +334,7 @@ export default function EventFinance() {
     setShowIncomeForm(false);
     setEditingIncomeId(null);
     setSourceSelection('');
+    setSelectedUnitId(null);
     setCustomSource('');
     setIncomeForm(EMPTY_INCOME_FORM);
     setSelectedIncomeFile(null);
@@ -319,6 +354,7 @@ export default function EventFinance() {
   };
 
   const handleStartEditIncome = (income) => {
+    if (!canManageFinance) return;
     setEditingIncomeId(income.id);
     setSelectedIncomeFile(null);
     setIncomeUploadError('');
@@ -331,33 +367,36 @@ export default function EventFinance() {
     setIncomeFileName(income.receipt_file_name || '');
 
     const existingSource = (income.source_name || '').trim();
+    const cleanedDesc = stripStatusTags(income.description || '');
 
-    // Check if existingSource matches any option in residentOptions
-    const match = residentOptions.find((opt) => {
-      if (!existingSource) return false;
-      const srcLower = existingSource.toLowerCase();
-      const valLower = (opt.value || '').toLowerCase();
-      const nameLower = (opt.name || '').toLowerCase();
-      const labelLower = (opt.label || '').toLowerCase();
-      const houseLower = (opt.houseLabel || '').toLowerCase();
+    let match = income.unit_id != null
+      ? residentOptions.find((opt) => Number(opt.id) === Number(income.unit_id))
+      : null;
 
-      // Direct exact match
-      if (valLower === srcLower || nameLower === srcLower || labelLower === srcLower) {
-        return true;
-      }
-      // House label match (e.g., existingSource is "Ula H. iswara - CB1 no 6" or contains "CB1 no 6")
-      if (houseLower && (srcLower.includes(houseLower) || houseLower.includes(srcLower))) {
-        return true;
-      }
-      // Name match (if length > 2)
-      if (nameLower && nameLower.length > 2 && (srcLower.includes(nameLower) || nameLower.includes(srcLower))) {
-        return true;
-      }
-      return false;
-    });
+    if (!match && existingSource) {
+      match = residentOptions.find((opt) => {
+        const srcLower = existingSource.toLowerCase();
+        const valLower = (opt.value || '').toLowerCase();
+        const nameLower = (opt.name || '').toLowerCase();
+        const labelLower = (opt.label || '').toLowerCase();
+        const houseLower = (opt.houseLabel || '').toLowerCase();
+
+        if (valLower === srcLower || nameLower === srcLower || labelLower === srcLower || houseLower === srcLower) {
+          return true;
+        }
+        if (houseLower && (srcLower.endsWith(` - ${houseLower}`) || srcLower === houseLower)) {
+          return true;
+        }
+        if (nameLower && nameLower.length > 2 && (srcLower.includes(nameLower) || nameLower.includes(srcLower))) {
+          return true;
+        }
+        return false;
+      });
+    }
 
     if (match) {
       setSourceSelection(match.value);
+      setSelectedUnitId(match.id);
       setCustomSource('');
       setIncomeForm({
         income_date: income.income_date ? new Date(income.income_date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10),
@@ -365,10 +404,11 @@ export default function EventFinance() {
         source_name: match.value,
         amount: String(income.amount || ''),
         payment_method: income.payment_method || 'cash',
-        description: income.description || '',
+        description: cleanedDesc,
       });
     } else if (existingSource) {
       setSourceSelection('__OTHER__');
+      setSelectedUnitId(null);
       setCustomSource(existingSource);
       setIncomeForm({
         income_date: income.income_date ? new Date(income.income_date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10),
@@ -376,10 +416,11 @@ export default function EventFinance() {
         source_name: existingSource,
         amount: String(income.amount || ''),
         payment_method: income.payment_method || 'cash',
-        description: income.description || '',
+        description: cleanedDesc,
       });
     } else {
       setSourceSelection('');
+      setSelectedUnitId(null);
       setCustomSource('');
       setIncomeForm({
         income_date: income.income_date ? new Date(income.income_date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10),
@@ -387,7 +428,7 @@ export default function EventFinance() {
         source_name: '',
         amount: String(income.amount || ''),
         payment_method: income.payment_method || 'cash',
-        description: income.description || '',
+        description: cleanedDesc,
       });
     }
 
@@ -396,6 +437,7 @@ export default function EventFinance() {
   };
 
   const handleStartEditExpense = (expense) => {
+    if (!canManageFinance) return;
     setEditingExpenseId(expense.id);
     setSelectedExpenseFile(null);
     setExpenseUploadError('');
@@ -419,7 +461,7 @@ export default function EventFinance() {
 
   const submitIncome = async (e) => {
     e.preventDefault();
-    if (submittingIncome) return;
+    if (!canManageFinance || submittingIncome) return;
 
     const finalSource = sourceSelection === '__OTHER__' ? customSource.trim() : (incomeForm.source_name || '').trim();
     if (!finalSource) {
@@ -432,6 +474,7 @@ export default function EventFinance() {
       const payload = {
         ...incomeForm,
         source_name: finalSource,
+        unit_id: sourceSelection === '__OTHER__' ? null : selectedUnitId,
         amount: Number(incomeForm.amount),
         scope: 'event',
         event_id: eventId,
@@ -439,10 +482,10 @@ export default function EventFinance() {
       };
 
       if (editingIncomeId) {
-        await updateNonIplIncome(session?.access_token, editingIncomeId, payload);
+        await updateNonIplIncome(token, editingIncomeId, payload);
         toast.success('Pemasukan event berhasil diperbarui.');
       } else {
-        await createNonIplIncome(session?.access_token, payload);
+        await createNonIplIncome(token, payload);
         toast.success('Pemasukan event berhasil dicatat.');
       }
 
@@ -456,16 +499,17 @@ export default function EventFinance() {
   };
 
   const handleDeleteIncome = async (id) => {
+    if (!canManageFinance) return;
     if (!window.confirm('Hapus pemasukan event ini? Transaksi yang dihapus tidak akan dihitung dalam laporan keuangan.')) return;
     try {
-      await deleteNonIplIncome(session?.access_token, id);
+      await deleteNonIplIncome(token, id);
       toast.success('Pemasukan event berhasil dihapus.');
-      // Optimistic removal so UI updates immediately
       setReport((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
           incomes: (prev.incomes || []).filter((item) => item.id !== id),
+          houseSummary: null,
         };
       });
       await load();
@@ -476,7 +520,7 @@ export default function EventFinance() {
 
   const submitExpense = async (e) => {
     e.preventDefault();
-    if (submittingExpense) return;
+    if (!canManageFinance || submittingExpense) return;
     setSubmittingExpense(true);
     try {
       const expensePayload = {
@@ -491,10 +535,10 @@ export default function EventFinance() {
       };
 
       if (editingExpenseId) {
-        await updateExpense(session?.access_token, editingExpenseId, expensePayload);
+        await updateExpense(token, editingExpenseId, expensePayload);
         toast.success('Pengeluaran event berhasil diperbarui.');
       } else {
-        await createExpense(session?.access_token, expensePayload);
+        await createExpense(token, expensePayload);
         toast.success('Pengeluaran event berhasil dicatat.');
       }
 
@@ -508,11 +552,11 @@ export default function EventFinance() {
   };
 
   const handleDeleteExpense = async (id) => {
+    if (!canManageFinance) return;
     if (!window.confirm('Hapus pengeluaran event ini? Transaksi yang dihapus tidak akan dihitung dalam laporan keuangan.')) return;
     try {
-      await deleteExpense(session?.access_token, id);
+      await deleteExpense(token, id);
       toast.success('Pengeluaran event berhasil dihapus.');
-      // Optimistic removal so UI updates immediately
       setReport((prev) => {
         if (!prev) return prev;
         return {
@@ -526,47 +570,183 @@ export default function EventFinance() {
     }
   };
 
+  // All non-deleted incomes (deduplicated defensively by id)
+  const allIncomes = useMemo(
+    () => dedupeRecordsById((report?.incomes || []).filter((i) => !i.deleted_at)),
+    [report?.incomes]
+  );
+
+  const houseSummary = useMemo(() => {
+    if (report?.houseSummary && Array.isArray(report.houseSummary.rows)) {
+      return report.houseSummary;
+    }
+    return buildEventHouseSummary({
+      event: report?.event || event,
+      units,
+      residents,
+      unitTargets: report?.unitTargets || [],
+      incomes: allIncomes,
+    });
+  }, [report, event, units, residents, allIncomes]);
+
+  const houseReceiptMap = useMemo(
+    () =>
+      buildHouseIncomeReceiptMap({
+        incomes: allIncomes,
+        units,
+        residents,
+        houseSummary,
+        event: report?.event || event,
+      }),
+    [allIncomes, units, residents, houseSummary, report?.event, event]
+  );
+
+  const accessibleUnitIds = useMemo(
+    () =>
+      getAccessibleUnitIdsForUser({
+        profile,
+        user,
+        units,
+        residents,
+        report,
+      }),
+    [profile, user, units, residents, report]
+  );
+
+  const handleDownloadReceipt = (income, receiptMeta) => {
+    if (!receiptMeta) return;
+    if (!accessibleUnitIds.has(Number(receiptMeta.unit_id))) {
+      toast.error('Kuitansi hanya dapat diunduh oleh pemilik atau warga yang menempati rumah terkait.');
+      return;
+    }
+    try {
+      downloadEventReceipt({
+        event: report?.event || event,
+        income,
+        receiptMeta,
+        committee: {
+          leader_name: leaderName,
+          treasurer_names: treasurerNames,
+        },
+      });
+      toast.success(
+        `Kuitansi pembayaran ke-${receiptMeta.payment_sequence} (${receiptMeta.house_label}) diunduh.`
+      );
+    } catch (error) {
+      toast.error(error?.message || 'Gagal membuat file kuitansi.');
+    }
+  };
+
+  const displayedHouseRows = useMemo(() => {
+    const q = houseSearch.trim().toLowerCase();
+    return (houseSummary.rows || []).filter((row) => {
+      if (houseSummary.has_house_target) {
+        if (houseFilterMode === 'started' && row.paid_amount <= 0 && row.pending_amount <= 0) {
+          return false;
+        }
+        if (houseFilterMode === 'shortfall' && !['partial', 'unpaid'].includes(row.status)) {
+          return false;
+        }
+        if (houseFilterMode === 'paid' && !['paid', 'overpaid'].includes(row.status)) {
+          return false;
+        }
+      } else if (row.paid_amount <= 0 && row.pending_amount <= 0) {
+        return false;
+      }
+
+      if (q) {
+        const matchLabel = String(row.house_label || '').toLowerCase().includes(q);
+        const matchName = String(row.occupant_name || '').toLowerCase().includes(q);
+        if (!matchLabel && !matchName) return false;
+      }
+      return true;
+    });
+  }, [houseSummary, houseFilterMode, houseSearch]);
+
   if (loading) return <div className="pv-card p-8 text-center text-sm text-forest-500">Memuat laporan event...</div>;
   if (!canView || !event) return <div className="pv-card p-8 text-center text-sm text-red-600">Event tidak ditemukan atau tidak dapat diakses.</div>;
 
-  // Defensive filtering for soft-deleted items
-  let incomes = (report?.incomes || []).filter(i => !i.deleted_at);
-  let expenses = (report?.expenses || []).filter(e => !e.deleted_at);
+  let incomes = allIncomes;
+  let expenses = dedupeRecordsById((report?.expenses || []).filter((e) => !e.deleted_at));
 
   if (dateFrom) {
-    incomes = incomes.filter(i => i.income_date >= dateFrom);
-    expenses = expenses.filter(e => (e.expense_date || e.date) >= dateFrom);
+    incomes = incomes.filter((i) => i.income_date >= dateFrom);
+    expenses = expenses.filter((e) => (e.expense_date || e.date) >= dateFrom);
   }
   if (dateTo) {
-    incomes = incomes.filter(i => i.income_date <= dateTo);
-    expenses = expenses.filter(e => (e.expense_date || e.date) <= dateTo);
+    incomes = incomes.filter((i) => i.income_date <= dateTo);
+    expenses = expenses.filter((e) => (e.expense_date || e.date) <= dateTo);
   }
   if (categoryFilter) {
-    incomes = incomes.filter(i => i.category.toLowerCase().includes(categoryFilter.toLowerCase()));
-    expenses = expenses.filter(e => e.category.toLowerCase().includes(categoryFilter.toLowerCase()));
+    incomes = incomes.filter((i) => (i.category || '').toLowerCase().includes(categoryFilter.toLowerCase()));
+    expenses = expenses.filter((e) => (e.category || '').toLowerCase().includes(categoryFilter.toLowerCase()));
   }
 
-  const filteredTotalIncome = incomes.reduce((sum, i) => sum + Number(i.amount), 0);
-  const filteredTotalExpense = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
+  const verifiedIncomes = incomes.filter((i) => parseIncomeVerificationStatus(i) === 'verified');
+  const pendingIncomes = incomes.filter((i) => parseIncomeVerificationStatus(i) === 'pending_verification');
+  const filteredTotalIncome = verifiedIncomes.reduce((sum, i) => sum + Number(i.amount || 0), 0);
+  const filteredPendingIncome = pendingIncomes.reduce((sum, i) => sum + Number(i.amount || 0), 0);
+  const filteredTotalExpense = expenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const filteredNet = filteredTotalIncome - filteredTotalExpense;
 
   const handleExportCSV = () => {
     const rows = [
-      ['Tipe', 'Tanggal', 'Kategori', 'Sumber/Keterangan', 'Metode', 'Nominal']
+      ['Tipe', 'Tanggal', 'Kategori', 'Sumber/Keterangan', 'Metode', 'Status', 'Nominal']
     ];
-    incomes.forEach(i => {
-      rows.push(['Pemasukan', formatDate(i.income_date), i.category, i.source_name || i.description, i.payment_method || '-', i.amount]);
+    incomes.forEach((i) => {
+      rows.push([
+        'Pemasukan',
+        formatDate(i.income_date),
+        i.category,
+        i.source_name || stripStatusTags(i.description),
+        i.payment_method || '-',
+        parseIncomeVerificationStatus(i),
+        i.amount,
+      ]);
     });
-    expenses.forEach(e => {
-      rows.push(['Pengeluaran', formatDate(e.expense_date || e.date), e.category, e.description, '-', e.amount]);
+    expenses.forEach((e) => {
+      rows.push([
+        'Pengeluaran',
+        formatDate(e.expense_date || e.date),
+        e.category,
+        e.description,
+        '-',
+        'verified',
+        e.amount,
+      ]);
     });
-    const csvContent = "data:text/csv;charset=utf-8," + rows.map(e => e.join(",")).join("\n");
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `laporan_event_${eventId}.csv`);
-    document.body.appendChild(link);
-    link.click();
+    downloadCsv(`laporan_transaksi_event_${event.event_code || eventId}.csv`, rows);
+  };
+
+  const handleExportHouseCSV = () => {
+    const rows = houseSummary.has_house_target
+      ? [['Blok', 'No Rumah', 'Rumah', 'Penghuni', 'Target', 'Sudah Dibayar', 'Sisa / Kurang', 'Status']]
+      : [['Blok', 'No Rumah', 'Rumah', 'Penghuni', 'Jumlah Setoran', 'Sudah Dibayar']];
+
+    displayedHouseRows.forEach((row) => {
+      if (houseSummary.has_house_target) {
+        rows.push([
+          row.block,
+          row.unit_number,
+          row.house_label,
+          row.occupant_name || '-',
+          row.target_amount ?? 0,
+          row.paid_amount,
+          row.remaining_amount ?? 0,
+          row.status,
+        ]);
+      } else {
+        rows.push([
+          row.block,
+          row.unit_number,
+          row.house_label,
+          row.occupant_name || '-',
+          row.payment_count,
+          row.paid_amount,
+        ]);
+      }
+    });
+    downloadCsv(`rekap_rumah_event_${event.event_code || eventId}.csv`, rows);
   };
 
   return (
@@ -574,9 +754,23 @@ export default function EventFinance() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <Link className="text-sm text-forest-500 hover:text-forest-800" to="/events">← Kembali ke Daftar Event</Link>
-          <div className="mt-2 flex items-center gap-3">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <h1 className="text-2xl font-bold text-forest-900">{event.title}</h1>
-            <span className="rounded-full bg-forest-100 px-3 py-1 text-xs font-semibold text-forest-700">{event.status}</span>
+            <span className="rounded-full bg-forest-100 px-3 py-1 text-xs font-semibold text-forest-700 uppercase">{event.status}</span>
+            {houseSummary.has_house_target ? (
+              <span className="rounded-full bg-gold-50 border border-gold-200 px-3 py-1 text-xs font-semibold text-gold-800">
+                🎯 Target Default: {formatRupiah(houseSummary.default_target_amount || 0)}/rumah
+              </span>
+            ) : (
+              <span className="rounded-full bg-sky-50 border border-sky-200 px-3 py-1 text-xs font-medium text-sky-700">
+                📊 Tanpa Target per Rumah
+              </span>
+            )}
+            {event.is_finance_viewable_by_warga && (
+              <span className="rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-semibold text-emerald-700">
+                🌐 Terbuka ke Warga
+              </span>
+            )}
           </div>
           <p className="mt-1 text-sm text-forest-500">
             📅 {formatDate(event.event_date)}{event.location ? ` · 📍 ${event.location}` : ''}
@@ -585,10 +779,10 @@ export default function EventFinance() {
           {/* Committee badges in detail header */}
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
             <span className="rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1 text-amber-800 font-medium">
-              👑 Ketua Event: {leader ? (leader.profile_name || 'Terdaftar') : 'Belum di-assign'}
+              👑 Ketua Event: {leaderName || 'Belum di-assign'}
             </span>
             <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-emerald-800 font-medium">
-              💰 Bendahara Event: {treasurer ? (treasurer.profile_name || 'Terdaftar') : 'Belum di-assign'}
+              💰 Bendahara Event: {treasurerNames.length > 0 ? treasurerNames.join(', ') : 'Belum di-assign'}
             </span>
           </div>
         </div>
@@ -607,22 +801,272 @@ export default function EventFinance() {
       </div>
 
       <div className="flex flex-wrap items-center gap-3 bg-white p-4 rounded-xl shadow-sm border border-forest-100">
-        <label className="text-sm text-forest-700 flex flex-col">Dari Tanggal<input type="date" className="pv-input py-1 text-sm mt-1" value={dateFrom} onChange={e => setDateFrom(e.target.value)}/></label>
-        <label className="text-sm text-forest-700 flex flex-col">Sampai Tanggal<input type="date" className="pv-input py-1 text-sm mt-1" value={dateTo} onChange={e => setDateTo(e.target.value)}/></label>
-        <label className="text-sm text-forest-700 flex flex-col">Kategori<input type="text" className="pv-input py-1 text-sm mt-1" placeholder="Cari..." value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}/></label>
+        <label className="text-sm text-forest-700 flex flex-col">Dari Tanggal<input type="date" className="pv-input py-1 text-sm mt-1" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} /></label>
+        <label className="text-sm text-forest-700 flex flex-col">Sampai Tanggal<input type="date" className="pv-input py-1 text-sm mt-1" value={dateTo} onChange={(e) => setDateTo(e.target.value)} /></label>
+        <label className="text-sm text-forest-700 flex flex-col">Kategori<input type="text" className="pv-input py-1 text-sm mt-1" placeholder="Cari..." value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} /></label>
         <div className="flex-1 text-right mt-5">
-          <button type="button" className="pv-btn-ghost py-1.5 text-sm" onClick={handleExportCSV}>Export CSV</button>
+          <button type="button" className="pv-btn-ghost py-1.5 text-sm" onClick={handleExportCSV}>Export Transaksi CSV</button>
         </div>
       </div>
 
-      {!canManageFinance && <div className="bg-blue-50 border border-blue-200 text-blue-700 px-4 py-2 rounded-lg text-sm">Mode Read-Only: Anda login sebagai Ketua Event / Anggota Panitia / Viewer (Hanya memantau).</div>}
+      {!canManageFinance && (
+        <div className="bg-blue-50 border border-blue-200 text-blue-700 px-4 py-2.5 rounded-lg text-xs sm:text-sm">
+          {role === 'warga'
+            ? 'Mode Read-Only Warga: Anda melihat laporan keuangan berjalan event ini untuk transparansi warga.'
+            : 'Mode Read-Only: Anda hanya dapat memantau laporan keuangan event ini tanpa mengubah transaksi.'}
+        </div>
+      )}
 
       <div className="grid gap-4 sm:grid-cols-3">
-        <div className="pv-card p-4"><p className="text-xs text-forest-500">Total Pemasukan</p><p className="mt-1 text-xl font-bold text-emerald-700">{formatRupiah(filteredTotalIncome)}</p></div>
-        <div className="pv-card p-4"><p className="text-xs text-forest-500">Total Pengeluaran</p><p className="mt-1 text-xl font-bold text-red-600">{formatRupiah(filteredTotalExpense)}</p></div>
-        <div className="pv-card p-4"><p className="text-xs text-forest-500">Saldo / Net</p><p className="mt-1 text-xl font-bold text-forest-900">{formatRupiah(filteredNet)}</p></div>
+        <div className="pv-card p-4">
+          <p className="text-xs text-forest-500">Total Pemasukan</p>
+          <p className="mt-1 text-xl font-bold font-mono text-emerald-700">{formatRupiah(filteredTotalIncome)}</p>
+          {filteredPendingIncome > 0 && (
+            <p className="text-[11px] text-amber-700 mt-1">+ {formatRupiah(filteredPendingIncome)} menunggu verifikasi</p>
+          )}
+        </div>
+        <div className="pv-card p-4">
+          <p className="text-xs text-forest-500">Total Pengeluaran</p>
+          <p className="mt-1 text-xl font-bold font-mono text-red-600">{formatRupiah(filteredTotalExpense)}</p>
+        </div>
+        <div className="pv-card p-4">
+          <p className="text-xs text-forest-500">Saldo / Net</p>
+          <p className="mt-1 text-xl font-bold font-mono text-forest-900">{formatRupiah(filteredNet)}</p>
+        </div>
       </div>
 
+      {/* Rekap Pembayaran per Rumah */}
+      <div className="pv-card overflow-hidden">
+        <div className="border-b border-forest-100 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-semibold text-forest-900">Rekap Pembayaran per Rumah</h2>
+            <p className="text-xs text-forest-500 mt-0.5">
+              {houseSummary.has_house_target
+                ? 'Menampilkan nominal yang sudah dibayar, target rumah, dan sisa kekurangannya (diurutkan per blok & nomor rumah).'
+                : 'Menampilkan total pembayaran masing-masing rumah yang sudah membayar (diurutkan per blok & nomor rumah).'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageTargets && houseSummary.has_house_target && (
+              <button
+                type="button"
+                onClick={() => setShowTargetsModal(true)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gold-50 hover:bg-gold-100 text-gold-800 border border-gold-200"
+              >
+                🎯 Atur Target per Rumah
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleExportHouseCSV}
+              className="pv-btn-ghost py-1.5 px-3 text-xs border border-forest-200"
+            >
+              Export Rekap Rumah CSV
+            </button>
+          </div>
+        </div>
+
+        {/* Ringkasan Rumah & Non-Rumah */}
+        <div className="px-5 py-3 bg-forest-50/70 border-b border-forest-100 flex flex-wrap items-center gap-3 text-xs">
+          <span className="px-2.5 py-1 rounded-lg bg-white border border-forest-200 text-forest-800 font-medium">
+            🏠 Rumah Sudah Bayar: <strong>{houseSummary.paid_house_count}</strong> ({formatRupiah(houseSummary.total_house_paid)})
+          </span>
+          {houseSummary.has_house_target && (
+            <>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium">
+                ✅ Lunas: <strong>{houseSummary.fully_paid_count}</strong>
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 font-medium">
+                ⏳ Kurang: <strong>{houseSummary.partial_count}</strong>
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-red-700 font-medium">
+                ⭕ Belum Bayar: <strong>{houseSummary.unpaid_count}</strong>
+              </span>
+            </>
+          )}
+          {houseSummary.total_other_income > 0 && (
+            <span className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 font-medium">
+              ➕ Pemasukan Non-Rumah / Lainnya: <strong>{formatRupiah(houseSummary.total_other_income)}</strong>
+            </span>
+          )}
+        </div>
+
+        {/* Filter & Search Bar Rekap Rumah */}
+        <div className="px-5 py-3 border-b border-forest-100 flex flex-wrap items-center justify-between gap-3">
+          <input
+            type="text"
+            className="pv-input py-1.5 text-xs max-w-xs"
+            placeholder="Cari blok, no rumah, atau nama..."
+            value={houseSearch}
+            onChange={(e) => setHouseSearch(e.target.value)}
+          />
+          {houseSummary.has_house_target && (
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { key: 'started', label: 'Sudah Mulai Bayar' },
+                { key: 'all', label: 'Semua Ber-target' },
+                { key: 'shortfall', label: 'Masih Kurang / Belum Bayar' },
+                { key: 'paid', label: 'Lunas' },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setHouseFilterMode(opt.key)}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                    houseFilterMode === opt.key
+                      ? 'bg-forest-800 text-white border-forest-800'
+                      : 'bg-white text-forest-700 border-forest-200 hover:bg-forest-50'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {displayedHouseRows.length === 0 ? (
+          <div className="p-6 text-center text-sm text-forest-500">
+            {houseSummary.has_house_target && houseFilterMode === 'started' && houseSummary.unpaid_count > 0
+              ? 'Belum ada rumah yang mulai membayar. Klik filter "Semua Ber-target" untuk melihat daftar target rumah.'
+              : 'Belum ada data pembayaran per rumah yang sesuai dengan filter.'}
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-forest-50 text-xs uppercase text-forest-500 font-semibold">
+                  <tr>
+                    <th className="px-5 py-3">No. Rumah</th>
+                    <th className="px-5 py-3">Penghuni</th>
+                    {houseSummary.has_house_target ? (
+                      <>
+                        <th className="px-5 py-3 text-right">Target</th>
+                        <th className="px-5 py-3 text-right">Sudah Bayar</th>
+                        <th className="px-5 py-3 text-right">Sisa / Kurang</th>
+                        <th className="px-5 py-3 text-center">Status</th>
+                      </>
+                    ) : (
+                      <>
+                        <th className="px-5 py-3 text-center">Setoran</th>
+                        <th className="px-5 py-3 text-right">Sudah Dibayar</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-forest-100">
+                  {displayedHouseRows.map((row) => (
+                    <tr key={row.unit_id} className="hover:bg-forest-50/40">
+                      <td className="px-5 py-3 font-bold text-forest-900 whitespace-nowrap">
+                        {row.house_label}
+                      </td>
+                      <td className="px-5 py-3 text-xs text-forest-600">
+                        <div>{row.occupant_name || '-'}</div>
+                        {row.target_notes && (
+                          <div className="text-[11px] text-forest-400">{row.target_notes}</div>
+                        )}
+                      </td>
+                      {houseSummary.has_house_target ? (
+                        <>
+                          <td className="px-5 py-3 text-right font-mono text-forest-700 whitespace-nowrap">
+                            {formatRupiah(row.target_amount)}
+                            {row.has_custom_target && (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-sans">
+                                Custom
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-right font-mono font-semibold text-emerald-700 whitespace-nowrap">
+                            {formatRupiah(row.paid_amount)}
+                            {row.pending_amount > 0 && (
+                              <div className="text-[10px] text-amber-600 font-normal">
+                                (+{formatRupiah(row.pending_amount)} pending)
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-right font-mono font-semibold whitespace-nowrap">
+                            {row.remaining_amount > 0 ? (
+                              <span className="text-red-600">{formatRupiah(row.remaining_amount)}</span>
+                            ) : row.excess_amount > 0 ? (
+                              <span className="text-emerald-700">Rp 0 (+{formatRupiah(row.excess_amount)})</span>
+                            ) : (
+                              <span className="text-emerald-700">Rp 0</span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-center whitespace-nowrap">
+                            {getHouseStatusBadge(row)}
+                          </td>
+                        </>
+                      ) : (
+                        <>
+                          <td className="px-5 py-3 text-center text-xs text-forest-600 whitespace-nowrap">
+                            {row.payment_count}x
+                          </td>
+                          <td className="px-5 py-3 text-right font-mono font-semibold text-emerald-700 whitespace-nowrap">
+                            {formatRupiah(row.paid_amount)}
+                            {row.pending_amount > 0 && (
+                              <div className="text-[10px] text-amber-600 font-normal">
+                                (+{formatRupiah(row.pending_amount)} pending)
+                              </div>
+                            )}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="md:hidden divide-y divide-forest-100">
+              {displayedHouseRows.map((row) => (
+                <div key={row.unit_id} className="p-4 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-sm text-forest-900">{row.house_label}</p>
+                      <p className="text-xs text-forest-500">{row.occupant_name || '-'}</p>
+                    </div>
+                    {houseSummary.has_house_target ? (
+                      getHouseStatusBadge(row)
+                    ) : (
+                      <span className="text-xs font-semibold text-forest-600 bg-forest-50 px-2 py-0.5 rounded-full border border-forest-200">
+                        {row.payment_count}x setor
+                      </span>
+                    )}
+                  </div>
+                  {houseSummary.has_house_target ? (
+                    <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                      <div className="bg-forest-50 rounded-lg p-2">
+                        <span className="text-[10px] text-forest-500 block">Target</span>
+                        <span className="font-mono font-semibold text-forest-800">{formatRupiah(row.target_amount)}</span>
+                      </div>
+                      <div className="bg-emerald-50 rounded-lg p-2">
+                        <span className="text-[10px] text-emerald-700 block">Sudah Bayar</span>
+                        <span className="font-mono font-semibold text-emerald-800">{formatRupiah(row.paid_amount)}</span>
+                      </div>
+                      <div className={`${row.remaining_amount > 0 ? 'bg-red-50' : 'bg-emerald-50'} rounded-lg p-2`}>
+                        <span className="text-[10px] text-forest-500 block">Kurang</span>
+                        <span className={`font-mono font-semibold ${row.remaining_amount > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                          {formatRupiah(row.remaining_amount)}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between pt-1 text-xs bg-emerald-50 rounded-lg px-3 py-2">
+                      <span className="text-emerald-800 font-medium">Sudah Dibayar</span>
+                      <span className="font-mono font-bold text-emerald-700">{formatRupiah(row.paid_amount)}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Rincian Pemasukan */}
       <div className="pv-card overflow-hidden">
         <div className="border-b border-forest-100 px-5 py-4 flex justify-between items-center">
           <h2 className="font-semibold text-forest-900">Rincian Pemasukan</h2>
@@ -642,7 +1086,7 @@ export default function EventFinance() {
           )}
         </div>
 
-        {showIncomeForm && (
+        {canManageFinance && showIncomeForm && (
           <form className="p-5 border-b border-forest-100 bg-forest-50 grid gap-3 md:grid-cols-2" onSubmit={submitIncome}>
             {editingIncomeId && (
               <div className="md:col-span-2 flex items-center justify-between rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-800">
@@ -662,7 +1106,7 @@ export default function EventFinance() {
                 className="pv-input w-full"
                 type="date"
                 value={incomeForm.income_date}
-                onChange={e => setIncomeForm({...incomeForm, income_date: e.target.value})}
+                onChange={(e) => setIncomeForm({ ...incomeForm, income_date: e.target.value })}
                 required
               />
             </div>
@@ -673,7 +1117,7 @@ export default function EventFinance() {
                 className="pv-input w-full"
                 placeholder="Contoh: Patungan, Donasi"
                 value={incomeForm.category}
-                onChange={e => setIncomeForm({...incomeForm, category: e.target.value})}
+                onChange={(e) => setIncomeForm({ ...incomeForm, category: e.target.value })}
                 required
               />
             </div>
@@ -687,14 +1131,17 @@ export default function EventFinance() {
                   const val = e.target.value;
                   setSourceSelection(val);
                   if (val === '__OTHER__') {
+                    setSelectedUnitId(null);
                     setIncomeForm((prev) => ({ ...prev, source_name: customSource }));
                   } else {
+                    const matched = residentOptions.find((opt) => opt.value === val);
+                    setSelectedUnitId(matched ? matched.id : null);
                     setIncomeForm((prev) => ({ ...prev, source_name: val }));
                   }
                 }}
                 required
               >
-                <option value="">-- Pilih Warga (No Rumah & Nama) --</option>
+                <option value="">-- Pilih Warga (No Rumah &amp; Nama) --</option>
                 <optgroup label="Daftar Warga Palm Village (Per Rumah)">
                   {residentOptions.map((opt) => (
                     <option key={opt.id} value={opt.value}>
@@ -731,7 +1178,7 @@ export default function EventFinance() {
                 type="number"
                 placeholder="Contoh: 750000"
                 value={incomeForm.amount}
-                onChange={e => setIncomeForm({...incomeForm, amount: e.target.value})}
+                onChange={(e) => setIncomeForm({ ...incomeForm, amount: e.target.value })}
                 required
               />
             </div>
@@ -741,7 +1188,7 @@ export default function EventFinance() {
               <select
                 className="pv-input w-full"
                 value={incomeForm.payment_method}
-                onChange={e => setIncomeForm({...incomeForm, payment_method: e.target.value})}
+                onChange={(e) => setIncomeForm({ ...incomeForm, payment_method: e.target.value })}
               >
                 <option value="cash">💵 Tunai / Cash</option>
                 <option value="bank_transfer">🏦 Transfer Bank</option>
@@ -757,7 +1204,7 @@ export default function EventFinance() {
                 rows="2"
                 placeholder="Keterangan tambahan (contoh: Pembayaran 1 - Lunas)"
                 value={incomeForm.description}
-                onChange={e => setIncomeForm({...incomeForm, description: e.target.value})}
+                onChange={(e) => setIncomeForm({ ...incomeForm, description: e.target.value })}
               />
             </div>
 
@@ -777,7 +1224,7 @@ export default function EventFinance() {
                     ? `📎 ${selectedIncomeFile.name} (${(selectedIncomeFile.size / 1024).toFixed(0)} KB)`
                     : existingIncomeReceipt
                     ? `Tersimpan: ${existingIncomeReceipt.name}`
-                    : 'Pilih file bukti transfer / kwitansi (JPG/PNG)'}
+                    : incomeFileName || 'Pilih file bukti transfer / kwitansi (JPG/PNG)'}
                 </span>
                 <input
                   type="file"
@@ -840,20 +1287,44 @@ export default function EventFinance() {
                   <th className="px-5 py-3">Metode</th>
                   <th className="px-5 py-3 text-right">Nominal</th>
                   <th className="px-5 py-3 text-center">Bukti</th>
+                  <th className="px-5 py-3 text-center">Kuitansi</th>
                   {canManageFinance && <th className="px-5 py-3 text-center">Aksi</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-forest-100">
                 {incomes.map((income) => {
                   const receiptUrl = income.receipt_file_url || income.receipt_file;
+                  const incStatus = parseIncomeVerificationStatus(income);
+                  const cleanDesc = stripStatusTags(income.description);
+                  const receiptMeta = houseReceiptMap.get(income.id);
+                  const canDownloadReceipt = Boolean(
+                    receiptMeta && accessibleUnitIds.has(Number(receiptMeta.unit_id))
+                  );
                   return (
                     <tr key={income.id}>
                       <td className="px-5 py-3 whitespace-nowrap">{formatDate(income.income_date)}</td>
                       <td className="px-5 py-3">
-                        <div className="font-semibold text-forest-900">{income.category}</div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-forest-900">{income.category}</span>
+                          {receiptMeta && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                              Ke-{receiptMeta.payment_sequence}
+                            </span>
+                          )}
+                          {incStatus === 'pending_verification' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                              Menunggu Verifikasi
+                            </span>
+                          )}
+                          {incStatus === 'rejected' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
+                              Ditolak
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-forest-500">{income.source_name}</div>
-                        {income.description && (
-                          <div className="text-xs text-forest-400 mt-0.5 line-clamp-1">{income.description}</div>
+                        {cleanDesc && (
+                          <div className="text-xs text-forest-400 mt-0.5 line-clamp-1">{cleanDesc}</div>
                         )}
                       </td>
                       <td className="px-5 py-3 text-xs font-medium text-forest-700 whitespace-nowrap">
@@ -865,23 +1336,56 @@ export default function EventFinance() {
                           ? '💵 Tunai'
                           : (income.payment_method || '-')}
                       </td>
-                      <td className="px-5 py-3 text-right font-semibold text-emerald-700 whitespace-nowrap">
+                      <td className={`px-5 py-3 text-right font-mono font-semibold whitespace-nowrap ${
+                        incStatus === 'rejected'
+                          ? 'text-red-400 line-through'
+                          : incStatus === 'pending_verification'
+                          ? 'text-amber-700'
+                          : 'text-emerald-700'
+                      }`}>
                         {formatRupiah(income.amount)}
                       </td>
                       <td className="px-5 py-3 text-center whitespace-nowrap">
                         {receiptUrl ? (
-                          <a
-                            href={receiptUrl}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => setProofPreviewState({ item: income, kind: 'income' })}
                             className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2 py-1 rounded transition-colors"
-                            title={income.receipt_file_name || 'Buka Bukti Pembayaran'}
+                            title={income.receipt_file_name || 'Lihat Preview Bukti Pembayaran'}
                           >
                             <AiOutlinePaperClip className="shrink-0" />
                             <span>Bukti</span>
-                          </a>
+                          </button>
                         ) : (
                           <span className="text-xs text-forest-300">-</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-center whitespace-nowrap">
+                        {canDownloadReceipt ? (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadReceipt(income, receiptMeta)}
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest-800 hover:text-forest-950 bg-forest-50 hover:bg-forest-100 border border-forest-200 px-2.5 py-1 rounded transition-colors"
+                            title={`Unduh Kuitansi Pembayaran ke-${receiptMeta.payment_sequence} (Total terbayar: ${formatRupiah(receiptMeta.total_house_paid)})`}
+                          >
+                            <AiOutlineDownload className="shrink-0" />
+                            <span>Kuitansi</span>
+                          </button>
+                        ) : (
+                          <span
+                            className="text-xs text-forest-300"
+                            title={
+                              incStatus === 'pending_verification'
+                                ? 'Kuitansi tersedia setelah transaksi terverifikasi'
+                                : incStatus === 'rejected'
+                                ? 'Transaksi ditolak tidak memiliki kuitansi'
+                                : receiptMeta
+                                ? 'Kuitansi hanya dapat diunduh oleh pemilik atau warga yang menempati rumah ini'
+                                : 'Kuitansi khusus pembayaran rumah yang terverifikasi'
+                            }
+                          >
+                            -
+                          </span>
                         )}
                       </td>
                       {canManageFinance && (
@@ -914,6 +1418,7 @@ export default function EventFinance() {
         )}
       </div>
 
+      {/* Rincian Pengeluaran */}
       <div className="pv-card overflow-hidden">
         <div className="border-b border-forest-100 px-5 py-4 flex justify-between items-center">
           <h2 className="font-semibold text-forest-900">Rincian Pengeluaran</h2>
@@ -933,7 +1438,7 @@ export default function EventFinance() {
           )}
         </div>
 
-        {showExpenseForm && (
+        {canManageFinance && showExpenseForm && (
           <form className="p-5 border-b border-forest-100 bg-forest-50 grid gap-3 md:grid-cols-2" onSubmit={submitExpense}>
             {editingExpenseId && (
               <div className="md:col-span-2 flex items-center justify-between rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-800">
@@ -949,19 +1454,19 @@ export default function EventFinance() {
             )}
             <div>
               <label className="block text-xs font-medium text-forest-700 mb-1">Tanggal *</label>
-              <input className="pv-input w-full" type="date" value={expenseForm.expense_date} onChange={e => setExpenseForm({...expenseForm, expense_date: e.target.value})} required/>
+              <input className="pv-input w-full" type="date" value={expenseForm.expense_date} onChange={(e) => setExpenseForm({ ...expenseForm, expense_date: e.target.value })} required />
             </div>
             <div>
               <label className="block text-xs font-medium text-forest-700 mb-1">Kategori *</label>
-              <input className="pv-input w-full" placeholder="Kategori" value={expenseForm.category} onChange={e => setExpenseForm({...expenseForm, category: e.target.value})} required/>
+              <input className="pv-input w-full" placeholder="Kategori" value={expenseForm.category} onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })} required />
             </div>
             <div>
               <label className="block text-xs font-medium text-forest-700 mb-1">Nominal (Rp) *</label>
-              <input className="pv-input w-full" type="number" placeholder="Nominal" value={expenseForm.amount} onChange={e => setExpenseForm({...expenseForm, amount: e.target.value})} required/>
+              <input className="pv-input w-full" type="number" placeholder="Nominal" value={expenseForm.amount} onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })} required />
             </div>
             <div className="md:col-span-2">
               <label className="block text-xs font-medium text-forest-700 mb-1">Deskripsi / Catatan</label>
-              <textarea className="pv-input w-full" rows="2" placeholder="Deskripsi" value={expenseForm.description} onChange={e => setExpenseForm({...expenseForm, description: e.target.value})}/>
+              <textarea className="pv-input w-full" rows="2" placeholder="Deskripsi" value={expenseForm.description} onChange={(e) => setExpenseForm({ ...expenseForm, description: e.target.value })} />
             </div>
 
             {/* Bukti Pengeluaran File Upload */}
@@ -980,7 +1485,7 @@ export default function EventFinance() {
                     ? `📎 ${selectedExpenseFile.name} (${(selectedExpenseFile.size / 1024).toFixed(0)} KB)`
                     : existingExpenseReceipt
                     ? `Tersimpan: ${existingExpenseReceipt.name}`
-                    : 'Pilih file bukti kwitansi / nota (JPG/PNG)'}
+                    : expenseFileName || 'Pilih file bukti kwitansi / nota (JPG/PNG)'}
                 </span>
                 <input
                   type="file"
@@ -1048,27 +1553,26 @@ export default function EventFinance() {
               </thead>
               <tbody className="divide-y divide-forest-100">
                 {expenses.map((expense) => {
-                  const receiptUrl = expense.receipt_file_url || expense.receipt_file;
+                  const receiptUrl = expense.receipt_file_url || expense.receipt_file || expense.receipt_file_path;
                   return (
                     <tr key={expense.id}>
                       <td className="px-5 py-3 whitespace-nowrap">{formatDate(expense.expense_date || expense.date)}</td>
                       <td className="px-5 py-3 font-semibold text-forest-900">{expense.category}</td>
                       <td className="px-5 py-3 text-xs text-forest-500">{expense.description || '-'}</td>
-                      <td className="px-5 py-3 text-right font-semibold text-red-600 whitespace-nowrap">
+                      <td className="px-5 py-3 text-right font-mono font-semibold text-red-600 whitespace-nowrap">
                         {formatRupiah(expense.amount)}
                       </td>
                       <td className="px-5 py-3 text-center whitespace-nowrap">
                         {receiptUrl ? (
-                          <a
-                            href={receiptUrl}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => setProofPreviewState({ item: expense, kind: 'expense' })}
                             className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 hover:text-red-900 bg-red-50 hover:bg-red-100 border border-red-200 px-2 py-1 rounded transition-colors"
-                            title={expense.receipt_file_name || 'Buka Bukti Pengeluaran'}
+                            title={expense.receipt_file_name || 'Lihat Preview Bukti Pengeluaran'}
                           >
                             <AiOutlinePaperClip className="shrink-0" />
                             <span>Bukti</span>
-                          </a>
+                          </button>
                         ) : (
                           <span className="text-xs text-forest-300">-</span>
                         )}
@@ -1104,6 +1608,24 @@ export default function EventFinance() {
       </div>
 
       <p className="text-xs text-forest-400">Data laporan mengikuti otorisasi backend/RLS; akses assignment tidak dapat dipakai untuk event lain.</p>
+
+      <EventUnitTargetsModal
+        open={showTargetsModal}
+        onClose={() => setShowTargetsModal(false)}
+        event={event}
+        token={token}
+        units={units}
+        residents={residents}
+        existingTargets={report?.unitTargets || []}
+        onSaved={load}
+      />
+
+      <ProofPreviewModal
+        open={Boolean(proofPreviewState?.item)}
+        onClose={() => setProofPreviewState(null)}
+        item={proofPreviewState?.item || null}
+        kind={proofPreviewState?.kind || 'income'}
+      />
     </div>
   );
 }

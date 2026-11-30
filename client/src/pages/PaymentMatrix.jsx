@@ -52,7 +52,20 @@ import {
   sendEmailReceipt,
 } from '../services/mockData';
 import { compressImage } from '../utils/imageCompressor';
+import {
+  extractGoogleDriveFileId,
+  isImagePaymentProof,
+  getPaymentProofPreviewUrl,
+  getPaymentProofDirectUrl,
+} from '../utils/paymentProofUrl';
 import { AiOutlineDownload } from 'react-icons/ai';
+
+export {
+  extractGoogleDriveFileId,
+  isImagePaymentProof,
+  getPaymentProofPreviewUrl,
+  getPaymentProofDirectUrl,
+};
 
 export function isHangingPayment(payment, bill, cellStatus) {
   if (!bill) return false;
@@ -2013,129 +2026,6 @@ function formatPeriodShort(period) {
   const [y, m] = period.split('-');
   const monthName = MONTHS_LONG[parseInt(m, 10) - 1] || m;
   return `${monthName} ${y}`;
-}
-
-export function extractGoogleDriveFileId(url) {
-  if (!url || typeof url !== 'string') return null;
-  const trimmed = url.trim();
-  const fileMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/i);
-  if (fileMatch?.[1]) return fileMatch[1];
-  const idMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/i);
-  if (idMatch?.[1]) return idMatch[1];
-  if (/^[a-zA-Z0-9_-]{25,60}$/.test(trimmed)) return trimmed;
-  return null;
-}
-
-export function isImagePaymentProof(payment) {
-  let sourceUrl =
-    (typeof payment === 'string' ? payment : null) ||
-    payment?.proof_file_url ||
-    payment?.receipt_file_url ||
-    payment?.proof_url ||
-    payment?.file_url ||
-    payment?.proof_file_path ||
-    payment?.receipt_file ||
-    payment?.metadata?.proof_file_url ||
-    payment?.metadata?.drive_url ||
-    payment?.metadata?.file_url ||
-    '';
-
-  const driveId =
-    payment?.proof_file_id ||
-    payment?.metadata?.proof_file_id ||
-    extractGoogleDriveFileId(sourceUrl);
-
-  if (driveId || payment?.proof_file_provider === 'google_drive') {
-    return true;
-  }
-
-  const mimeType = String(payment?.proof_file_mime_type || payment?.receipt_file_mime_type || '').toLowerCase();
-  const fileName = String(
-    payment?.proof_file_name ||
-    payment?.receipt_file_name ||
-    payment?.receipt_file ||
-    payment?.receiptFile ||
-    ''
-  ).toLowerCase();
-  const fileUrl = String(sourceUrl).toLowerCase();
-
-  return (
-    mimeType.startsWith('image/') ||
-    /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(fileName) ||
-    /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(fileUrl) ||
-    /googleusercontent\.com/i.test(fileUrl) ||
-    Boolean(fileUrl && !fileUrl.endsWith('.pdf'))
-  );
-}
-
-export function getPaymentProofPreviewUrl(payment) {
-  let sourceUrl =
-    (typeof payment === 'string' ? payment : null) ||
-    payment?.proof_file_url ||
-    payment?.receipt_file_url ||
-    payment?.proof_url ||
-    payment?.file_url ||
-    payment?.proof_file_path ||
-    payment?.receipt_file ||
-    payment?.metadata?.proof_file_url ||
-    payment?.metadata?.drive_url ||
-    payment?.metadata?.file_url;
-
-  const driveId =
-    payment?.proof_file_id ||
-    payment?.metadata?.proof_file_id ||
-    extractGoogleDriveFileId(sourceUrl);
-
-  if (driveId) {
-    return `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveId)}=w1200`;
-  }
-
-  if (!sourceUrl) return null;
-  sourceUrl = String(sourceUrl).trim();
-
-  // Full HTTP/HTTPS URL
-  if (sourceUrl.startsWith('http://') || sourceUrl.startsWith('https://')) {
-    return sourceUrl;
-  }
-
-  // Supabase Storage relative file path (e.g. "2026-09__unit-13__payment-...")
-  const cleanPath = sourceUrl.replace(/^payments\//, '');
-  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://mzjgliclzihrdjaqzmqg.supabase.co';
-  return `${supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/public/payments/${encodeURIComponent(cleanPath)}`;
-}
-
-export function getPaymentProofDirectUrl(payment) {
-  let sourceUrl =
-    (typeof payment === 'string' ? payment : null) ||
-    payment?.proof_file_url ||
-    payment?.receipt_file_url ||
-    payment?.proof_url ||
-    payment?.file_url ||
-    payment?.proof_file_path ||
-    payment?.receipt_file ||
-    payment?.metadata?.proof_file_url ||
-    payment?.metadata?.drive_url ||
-    payment?.metadata?.file_url;
-
-  const driveId =
-    payment?.proof_file_id ||
-    payment?.metadata?.proof_file_id ||
-    extractGoogleDriveFileId(sourceUrl);
-
-  if (driveId) {
-    return `https://drive.google.com/file/d/${driveId}/view`;
-  }
-
-  if (!sourceUrl) return '';
-  sourceUrl = String(sourceUrl).trim();
-
-  if (sourceUrl.startsWith('http://') || sourceUrl.startsWith('https://')) {
-    return sourceUrl;
-  }
-
-  const cleanPath = sourceUrl.replace(/^payments\//, '');
-  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://mzjgliclzihrdjaqzmqg.supabase.co';
-  return `${supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/public/payments/${encodeURIComponent(cleanPath)}`;
 }
 
 function getResolvedPaymentDate(payment, bill) {

@@ -12,6 +12,7 @@ import {
   AiOutlineUserAdd,
   AiOutlineCheckCircle,
   AiOutlineFolder,
+  AiOutlineCalendar,
 } from 'react-icons/ai';
 import { useAuth } from '../hooks/useAuth';
 import { useTour } from '../context/TourContext';
@@ -24,7 +25,7 @@ import {
   roleLabel,
   OCCUPANCY_STATUS,
 } from '../services/dataHelpers';
-import { fetchDashboardData, IS_DEMO } from '../services/dataService';
+import { fetchDashboardData, fetchMyEventAccess, IS_DEMO } from '../services/dataService';
 
 export default function Home() {
   const { profile, role, session } = useAuth();
@@ -33,6 +34,7 @@ export default function Home() {
   const isBendahara = isBendaharaOrAbove(role);
 
   const [dashData, setDashData] = useState(null);
+  const [eventAccess, setEventAccess] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const now = new Date();
@@ -41,15 +43,19 @@ export default function Home() {
   const loadDashboard = useCallback(async () => {
     setIsLoading(true);
     try {
-      const data = await fetchDashboardData(session?.access_token, { role, period: currentPeriod });
+      const [data, accessData] = await Promise.all([
+        fetchDashboardData(session?.access_token, { role, period: currentPeriod }),
+        fetchMyEventAccess(session?.access_token, { role, profileId: profile?.id }).catch(() => null),
+      ]);
       setDashData(data);
+      setEventAccess(accessData);
     } catch {
       // Dashboard should not crash — just show zeros
       setDashData({ report: null, pendingRegistrationCount: 0, pendingPaymentCount: 0 });
     } finally {
       setIsLoading(false);
     }
-  }, [session?.access_token, role, currentPeriod]);
+  }, [session?.access_token, role, currentPeriod, profile?.id]);
 
   useEffect(() => {
     loadDashboard();
@@ -106,6 +112,17 @@ export default function Home() {
         desc: 'Arsip berkas & transparansi warga.',
         bgClass: 'bg-rose-50 text-rose-600 border-rose-200/70 hover:bg-rose-100/70',
       },
+      ...((eventAccess?.events?.length || 0) > 0
+        ? [
+            {
+              to: '/events',
+              icon: AiOutlineCalendar,
+              title: 'Keuangan Event',
+              desc: 'Pantau laporan keuangan berjalan event.',
+              bgClass: 'bg-teal-50 text-teal-600 border-teal-200/70 hover:bg-teal-100/70',
+            },
+          ]
+        : []),
     ];
 
     if (hasMinRole(role, 'admin')) {
@@ -170,6 +187,13 @@ export default function Home() {
           title: 'Laporan',
           desc: 'Laporan keuangan bulanan & grafik.',
           bgClass: 'bg-teal-50 text-teal-600 border-teal-200/70 hover:bg-teal-100/70',
+        },
+        {
+          to: '/events',
+          icon: AiOutlineCalendar,
+          title: 'Event',
+          desc: 'Kelola kegiatan, target & keuangan event.',
+          bgClass: 'bg-cyan-50 text-cyan-600 border-cyan-200/70 hover:bg-cyan-100/70',
         },
         {
           to: '/settings',
@@ -257,6 +281,13 @@ export default function Home() {
           title: 'Laporan',
           desc: 'Laporan keuangan bulanan & grafik.',
           bgClass: 'bg-teal-50 text-teal-600 border-teal-200/70 hover:bg-teal-100/70',
+        },
+        {
+          to: '/events',
+          icon: AiOutlineCalendar,
+          title: 'Event',
+          desc: 'Kelola kegiatan, target & keuangan event.',
+          bgClass: 'bg-cyan-50 text-cyan-600 border-cyan-200/70 hover:bg-cyan-100/70',
         },
         {
           to: '/settings',

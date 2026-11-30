@@ -284,12 +284,15 @@ const buildAccessResponse = node({
         "const canManageGeneralFinance = actorRole === 'admin' || actorRole === 'bendahara';\n" +
         "const canManageEventGlobal = actorRole === 'admin' || actorRole === 'bendahara';\n" +
         "const eventsAccess = eventRows\n" +
-        "  .filter((event) => event && !event.deleted_at)\n" +
+        "  .filter((event) => event && event.id && !event.deleted_at)\n" +
         "  .map((event) => {\n" +
         "    const id = event.id;\n" +
         "    const assignment = assignmentMap.get(id) || null;\n" +
         "    const assignmentRole = assignment?.assignment_role || null;\n" +
-        "    const canView = canViewAllEvents || Boolean(assignment);\n" +
+        "    const st = String(event.status || 'active');\n" +
+        "    const isHiddenDraftForWarga = actorRole === 'warga' && st === 'draft';\n" +
+        "    const isPublicFinance = Boolean(event.is_finance_viewable_by_warga) && (st === 'active' || st === 'completed');\n" +
+        "    const canView = !isHiddenDraftForWarga && (canViewAllEvents || Boolean(assignment) || isPublicFinance);\n" +
         "    const canManageFinance = canManageGeneralFinance || assignmentRole === 'event_treasurer';\n" +
         "    const canManageEvent = canManageEventGlobal;\n" +
         "    return {\n" +
@@ -297,9 +300,12 @@ const buildAccessResponse = node({
         "      can_view: canView,\n" +
         "      can_manage_finance: canManageFinance,\n" +
         "      can_manage_event: canManageEvent,\n" +
-        "      assignment_role: assignmentRole\n" +
+        "      assignment_role: assignmentRole,\n" +
+        "      is_assigned: Boolean(assignment),\n" +
+        "      is_public_finance: isPublicFinance\n" +
         "    };\n" +
         "  }).filter((acc) => acc.can_view);\n" +
+        "const hasPublicFinanceEvents = eventsAccess.some((acc) => acc.is_public_finance);\n" +
         "const response = {\n" +
         "  ok: true,\n" +
         "  data: {\n" +
@@ -307,7 +313,9 @@ const buildAccessResponse = node({
         "      role: actorRole,\n" +
         "      can_view_all_events: canViewAllEvents,\n" +
         "      can_manage_general_finance: canManageGeneralFinance,\n" +
-        "      can_manage_event: canManageEventGlobal\n" +
+        "      can_manage_event: canManageEventGlobal,\n" +
+        "      has_public_finance_events: hasPublicFinanceEvents,\n" +
+        "      can_access_events_menu: canViewAllEvents || actorRole === 'pengurus' || eventsAccess.length > 0\n" +
         "    },\n" +
         "    events: eventsAccess\n" +
         "  },\n" +

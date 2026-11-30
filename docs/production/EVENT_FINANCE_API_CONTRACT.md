@@ -51,11 +51,12 @@ Error:
 
 | Workflow | Route | Minimum server-side permission | Data key |
 | --- | --- | --- | --- |
-| `PV API - Events List` | `/events/list` | Admin/Bendahara all, assigned users scoped | `events` |
+| `PV API - Events List` | `/events/list` | Admin/Bendahara all, assigned users scoped, approved warga when `is_finance_viewable_by_warga` and status `active`/`completed` | `events` |
 | `PV API - Events Detail` | `/events/detail` | Same as list | `event` |
 | `PV API - Events Create` | `/events/create` | Admin / Bendahara | `event` |
 | `PV API - Events Update` | `/events/update` | Admin / Bendahara | `event` |
 | `PV API - Events Delete` | `/events/delete` | Admin / Bendahara | `event` |
+| `PV API - Event Targets Upsert` | `/events/targets/upsert` | Admin / Bendahara | `targets` |
 | `PV API - Event Members List` | `/events/members/list` | Admin / Bendahara all, assigned users self/event scoped | `members` |
 | `PV API - Event Members Assign` | `/events/members/assign` | Admin / Bendahara | `member` |
 | `PV API - Event Members Revoke` | `/events/members/revoke` | Admin / Bendahara | `member` |
@@ -64,7 +65,7 @@ Error:
 | `PV API - Incomes Create` | `/incomes/create` | Admin/Bendahara general and all events, event treasurer assigned event only | `income` |
 | `PV API - Incomes Update` | `/incomes/update` | Same as create; source and target event must both be authorized | `income` |
 | `PV API - Incomes Delete` | `/incomes/delete` | Same as update | `income` |
-| `PV API - Reports Event Finance` | `/reports/event-finance` | Admin/Bendahara all, assigned users scoped read | `report` |
+| `PV API - Reports Event Finance` | `/reports/event-finance` | Admin/Bendahara all, assigned users scoped read, approved warga when `is_finance_viewable_by_warga` and status `active`/`completed` | `report` |
 
 Existing routes to extend carefully:
 
@@ -100,9 +101,32 @@ Existing routes to extend carefully:
   "end_date": "2026-08-17T12:00:00.000Z",
   "location": "Club House",
   "status": "active",
-  "documentation_url": "https://drive.google.com/drive/folders/xyz123"
+  "documentation_url": "https://drive.google.com/drive/folders/xyz123",
+  "has_house_target": true,
+  "house_target_amount": 150000,
+  "is_finance_viewable_by_warga": true
 }
 ```
+
+`/events/targets/upsert`
+
+```json
+{
+  "event_id": "uuid",
+  "targets": [
+    {
+      "unit_id": 12,
+      "target_amount": 0,
+      "notes": "Rumah kosong"
+    },
+    {
+      "unit_id": 15,
+      "target_amount": null
+    }
+  ]
+}
+```
+*Note: `target_amount === null` removes the per-unit override so the unit falls back to `events.house_target_amount`.*
 
 `/events/members/assign`
 
@@ -124,6 +148,7 @@ Existing routes to extend carefully:
   "income_date": "2026-08-01",
   "scope": "event",
   "event_id": "uuid",
+  "unit_id": 12,
   "category": "Sponsor",
   "source_name": "Sponsor A",
   "amount": 1500000,
@@ -160,6 +185,7 @@ Existing routes to extend carefully:
 Required mutation audit actions:
 
 - `event.create`, `event.update`, `event.delete`
+- `event_target.upsert`
 - `event_member.assign`, `event_member.revoke`
 - `income.create`, `income.update`, `income.delete`
 - `expense.create`, `expense.update`, `expense.delete`

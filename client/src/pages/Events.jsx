@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
+import EventUnitTargetsModal from '../components/EventUnitTargetsModal';
 import {
   assignEventMember,
   createEvent,
@@ -12,8 +13,16 @@ import {
   fetchMyEventAccess,
   fetchUsers,
   revokeEventMember,
+  fetchUnits,
+  fetchResidents,
+  fetchEventFinanceReport,
 } from '../services/dataService';
-import { formatDateTime } from '../services/dataHelpers';
+import {
+  canManageMasterEvent,
+  formatDateTime,
+  formatRupiah,
+  hasMinRole,
+} from '../services/dataHelpers';
 
 const EMPTY_FORM = {
   title: '',
@@ -24,10 +33,13 @@ const EMPTY_FORM = {
   description: '',
   documentation_url: '',
   status: 'draft',
+  has_house_target: false,
+  house_target_amount: '',
+  is_finance_viewable_by_warga: false,
 };
 
 const getStatusBadge = (status) => {
-  switch(status) {
+  switch (status) {
     case 'active': return 'bg-emerald-100 text-emerald-700';
     case 'completed': return 'bg-blue-100 text-blue-700';
     case 'cancelled': return 'bg-red-100 text-red-600';
@@ -62,9 +74,11 @@ export default function Events() {
   const toast = useToast();
   const token = session?.access_token;
   const profileId = profile?.id;
-  const isAdmin = role === 'admin' && !isReadOnly;
   const isFinanceManager = role === 'admin' || role === 'bendahara';
-  const canManageMaster = isFinanceManager && !isReadOnly;
+  const canManageMaster = canManageMasterEvent(role, isReadOnly);
+  const isPengurusOrAbove = hasMinRole(role, 'pengurus');
+  const isWargaViewer = role === 'warga';
+
   const [events, setEvents] = useState([]);
   const [access, setAccess] = useState({ events: [], global: {} });
   const [members, setMembers] = useState({});
@@ -78,6 +92,13 @@ export default function Events() {
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState('all');
   const [editingEvent, setEditingEvent] = useState(null);
+
+  // Target modal state
+  const [targetModalEvent, setTargetModalEvent] = useState(null);
+  const [targetModalUnits, setTargetModalUnits] = useState([]);
+  const [targetModalResidents, setTargetModalResidents] = useState([]);
+  const [targetModalExisting, setTargetModalExisting] = useState([]);
+  const [loadingTargetModal, setLoadingTargetModal] = useState(false);
 
   const loadMembers = useCallback(async (eventId) => {
     if (!token) return;
@@ -104,15 +125,23 @@ export default function Events() {
       setAccess(accessData || { events: [], global: {} });
       setLoading(false);
 
-      // Background fetch members for each event so badges are accurate immediately
+      const assignedSet = new Set(
+        (accessData?.events || [])
+          .filter((item) => item.is_assigned || Boolean(item.assignment_role))
+          .map((item) => item.event_id)
+      );
+
+      // Only prefetch committee members for Pengurus+ (never for warga)
       validEvents.forEach((ev) => {
-        loadMembers(ev.id);
+        if (isPengurusOrAbove && (canManageMaster || isFinanceManager || assignedSet.has(ev.id))) {
+          loadMembers(ev.id);
+        }
       });
     } catch (error) {
       toast.error(error.message || 'Gagal mengambil data event.');
       setLoading(false);
     }
-  }, [profileId, role, toast, token, loadMembers]);
+  }, [profileId, role, toast, token, loadMembers, canManageMaster, isFinanceManager, isPengurusOrAbove]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -148,12 +177,42 @@ export default function Events() {
     }
   };
 
+  const openTargetsModal = async (event) => {
+    setLoadingTargetModal(true);
+    try {
+      const [unitsRes, residentsRes, reportRes] = await Promise.all([
+        targetModalUnits.length > 0 ? Promise.resolve(targetModalUnits) : fetchUnits(token),
+        targetModalResidents.length > 0 ? Promise.resolve(targetModalResidents) : fetchResidents(token),
+        fetchEventFinanceReport(token, { eventId: event.id }).catch(() => null),
+      ]);
+      setTargetModalUnits(Array.isArray(unitsRes) ? unitsRes : []);
+      setTargetModalResidents(Array.isArray(residentsRes) ? residentsRes : []);
+      setTargetModalExisting(Array.isArray(reportRes?.unitTargets) ? reportRes.unitTargets : []);
+      setTargetModalEvent(event);
+    } catch (error) {
+      toast.error(error.message || 'Gagal memuat data rumah untuk target event.');
+    } finally {
+      setLoadingTargetModal(false);
+    }
+  };
+
   const submitEvent = async (event) => {
     event.preventDefault();
     if (!form.title.trim() || !form.event_code.trim() || !form.event_date) {
       toast.error('Judul, kode, dan tanggal mulai wajib diisi.');
       return;
     }
+
+    let houseTargetAmount = null;
+    if (form.has_house_target) {
+      const parsed = form.house_target_amount === '' ? 0 : Number(form.house_target_amount);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        toast.error('Nominal target default per rumah harus berupa angka >= 0.');
+        return;
+      }
+      houseTargetAmount = parsed;
+    }
+
     try {
       const payload = {
         ...form,
@@ -163,6 +222,9 @@ export default function Events() {
         location: form.location.trim() || null,
         description: form.description.trim() || null,
         documentation_url: form.documentation_url.trim() || null,
+        has_house_target: Boolean(form.has_house_target),
+        house_target_amount: houseTargetAmount,
+        is_finance_viewable_by_warga: Boolean(form.is_finance_viewable_by_warga),
       };
 
       if (editingEvent) {
@@ -233,26 +295,44 @@ export default function Events() {
     }
   };
 
-  const assignedEventIds = useMemo(() => new Set((access.events || []).map((item) => item.event_id)), [access.events]);
+  const assignedEventIds = useMemo(
+    () => new Set(
+      (access.events || [])
+        .filter((item) => item.is_assigned || Boolean(item.assignment_role))
+        .map((item) => item.event_id)
+    ),
+    [access.events]
+  );
 
-  const filteredEvents = events.filter(e => filterStatus === 'all' || e.status === filterStatus);
+  const filteredEvents = events.filter((e) => {
+    if (isWargaViewer && String(e.status || 'active') === 'draft') return false;
+    return filterStatus === 'all' || e.status === filterStatus;
+  });
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-forest-900">Event / Kegiatan</h1>
-          <p className="text-sm text-forest-500">Master event, tautan dokumentasi, dan kepanitiaan event (Ketua, Bendahara, Sie).</p>
+          <h1 className="text-2xl font-bold text-forest-900">
+            {isWargaViewer && !canManageMaster ? 'Keuangan Event Warga' : 'Event / Kegiatan'}
+          </h1>
+          <p className="text-sm text-forest-500">
+            {isWargaViewer && !canManageMaster
+              ? 'Daftar event yang laporan keuangan berjalannya dibuka untuk seluruh warga.'
+              : 'Master event, target iuran per rumah, transparansi warga, dokumentasi, dan kepanitiaan.'}
+          </p>
         </div>
         <div className="flex gap-2">
-          <select className="pv-input py-1.5 text-sm" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
-            <option value="all">Semua Status</option>
-            <option value="draft">Draft</option>
-            <option value="active">Aktif</option>
-            <option value="completed">Selesai</option>
-            <option value="cancelled">Dibatalkan</option>
-            <option value="archived">Diarsipkan</option>
-          </select>
+          {!isWargaViewer && (
+            <select className="pv-input py-1.5 text-sm" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+              <option value="all">Semua Status</option>
+              <option value="draft">Draft</option>
+              <option value="active">Aktif</option>
+              <option value="completed">Selesai</option>
+              <option value="cancelled">Dibatalkan</option>
+              <option value="archived">Diarsipkan</option>
+            </select>
+          )}
           {canManageMaster && (
             <button type="button" className="pv-btn-primary whitespace-nowrap" onClick={() => {
               setForm(EMPTY_FORM);
@@ -269,7 +349,7 @@ export default function Events() {
         <form className="pv-card grid gap-3 p-5 md:grid-cols-2" onSubmit={submitEvent}>
           <div className="md:col-span-2">
             <h2 className="text-base font-bold text-forest-900">{editingEvent ? 'Edit Data Event' : 'Buat Event Baru'}</h2>
-            <p className="text-xs text-forest-500">Isi data kegiatan dan tautan Google Drive dokumentasi (opsional).</p>
+            <p className="text-xs text-forest-500">Isi data kegiatan, pengaturan target iuran per rumah, dan visibilitas laporan warga.</p>
           </div>
           <input className="pv-input" placeholder="Judul event *" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required />
           <input className="pv-input" placeholder="Kode event (contoh: HUT-PV-2026) *" value={form.event_code} onChange={(e) => setForm({ ...form, event_code: e.target.value })} required />
@@ -285,6 +365,73 @@ export default function Events() {
           </select>
           <input className="pv-input md:col-span-2" placeholder="Link Folder Dokumentasi Kegiatan (Google Drive) - Opsional" value={form.documentation_url} onChange={(e) => setForm({ ...form, documentation_url: e.target.value })} />
           <textarea className="pv-input md:col-span-2" rows="3" placeholder="Deskripsi atau keterangan kegiatan" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+
+          {/* Pengaturan Target per Rumah & Transparansi Warga */}
+          <div className="md:col-span-2 rounded-xl bg-forest-50/80 border border-forest-200 p-4 space-y-3">
+            <p className="text-xs font-bold uppercase tracking-wide text-forest-800">Pengaturan Target &amp; Transparansi Warga</p>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 rounded border-forest-300 text-gold-600 focus:ring-gold-500"
+                checked={Boolean(form.is_finance_viewable_by_warga)}
+                onChange={(e) => setForm({ ...form, is_finance_viewable_by_warga: e.target.checked })}
+              />
+              <div>
+                <span className="text-sm font-semibold text-forest-900 block">
+                  Buka Laporan Keuangan Berjalan ke Seluruh Warga
+                </span>
+                <span className="text-xs text-forest-500">
+                  Jika aktif dan status event <strong>Aktif</strong> atau <strong>Selesai</strong>, seluruh warga memperoleh menu untuk melihat rekap pemasukan per rumah, pengeluaran, dan bukti transaksi secara read-only.
+                </span>
+              </div>
+            </label>
+
+            <div className="border-t border-forest-200/70 pt-3 space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-forest-300 text-gold-600 focus:ring-gold-500"
+                  checked={Boolean(form.has_house_target)}
+                  onChange={(e) => setForm({
+                    ...form,
+                    has_house_target: e.target.checked,
+                    house_target_amount: e.target.checked ? form.house_target_amount : '',
+                  })}
+                />
+                <div>
+                  <span className="text-sm font-semibold text-forest-900 block">
+                    Gunakan Target Nominal per Rumah
+                  </span>
+                  <span className="text-xs text-forest-500">
+                    Aktifkan jika setiap rumah memiliki target nominal iuran. Anda dapat menetapkan nominal default seragam lalu mengubah/mengecualikan rumah tertentu setelah event tersimpan.
+                  </span>
+                </div>
+              </label>
+
+              {form.has_house_target && (
+                <div className="pl-6">
+                  <label className="block text-xs font-semibold text-forest-700 mb-1">
+                    Nominal Target Default per Rumah (Rp) *
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1000"
+                    className="pv-input max-w-xs font-mono"
+                    placeholder="Contoh: 150000"
+                    value={form.house_target_amount}
+                    onChange={(e) => setForm({ ...form, house_target_amount: e.target.value })}
+                    required
+                  />
+                  <p className="text-[11px] text-forest-500 mt-1">
+                    Isi <strong>0</strong> jika target akan diisi manual per rumah lewat tombol &ldquo;Atur Target Rumah&rdquo;.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
           <div className="flex gap-2 md:col-span-2">
             <button className="pv-btn-primary" type="submit">Simpan Event</button>
             <button className="pv-btn-ghost" type="button" onClick={() => { setShowForm(false); setEditingEvent(null); }}>Batal</button>
@@ -298,18 +445,26 @@ export default function Events() {
           Memuat data event...
         </div>
       ) : filteredEvents.length === 0 ? (
-        <div className="pv-card p-8 text-center text-sm text-forest-500">Tidak ada event yang sesuai dengan filter.</div>
+        <div className="pv-card p-8 text-center text-sm text-forest-500">
+          {isWargaViewer && !canManageMaster
+            ? 'Belum ada laporan keuangan event yang dibuka untuk warga saat ini.'
+            : 'Tidak ada event yang sesuai dengan filter.'}
+        </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {filteredEvents.map((event) => {
+            const accessItem = (access.events || []).find((item) => item.event_id === event.id);
             const isAssigned = assignedEventIds.has(event.id);
+            const isEventTreasurer = accessItem?.assignment_role === 'event_treasurer';
             const canManage = canManageMaster || isAssigned;
-            const eventMembers = (members[event.id] || []).filter(m => !m.revoked_at);
-            const leader = eventMembers.find(m => m.assignment_role === 'event_leader');
-            const treasurers = eventMembers.filter(m => m.assignment_role === 'event_treasurer');
-            const leaderName = leader ? (leader.profile_name || users.find(u => u.id === leader.profile_id)?.full_name || 'Terisi') : null;
-            const treasurerNames = treasurers.map(t => t.profile_name || users.find(u => u.id === t.profile_id)?.full_name || 'Terisi');
-            const isMembersLoading = loadingMembers[event.id] || members[event.id] === undefined;
+            // Kelola Panitia & status Ketua/Bendahara hanya untuk Pengurus ke atas sampai Admin
+            const showCommitteeInfo = isPengurusOrAbove && (canManageMaster || isFinanceManager || isAssigned);
+            const eventMembers = (members[event.id] || []).filter((m) => !m.revoked_at);
+            const leader = eventMembers.find((m) => m.assignment_role === 'event_leader');
+            const treasurers = eventMembers.filter((m) => m.assignment_role === 'event_treasurer');
+            const leaderName = leader ? (leader.profile_name || users.find((u) => u.id === leader.profile_id)?.full_name || 'Terisi') : null;
+            const treasurerNames = treasurers.map((t) => t.profile_name || users.find((u) => u.id === t.profile_id)?.full_name || 'Terisi');
+            const isMembersLoading = showCommitteeInfo && (loadingMembers[event.id] || members[event.id] === undefined);
 
             return (
               <article key={event.id} className="pv-card flex flex-col justify-between p-5">
@@ -328,8 +483,33 @@ export default function Events() {
                   <p className="mt-3 text-sm text-forest-600">
                     📅 {formatDateTime(event.event_date)}{event.location ? ` · 📍 ${event.location}` : ''}
                   </p>
-                  
+
                   {event.description && <p className="mt-2 text-sm text-forest-500">{event.description}</p>}
+
+                  {/* Target & Warga Visibility Badges */}
+                  <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                    {event.has_house_target ? (
+                      <span className="px-2.5 py-0.5 rounded-full border bg-gold-50 text-gold-800 border-gold-200 font-semibold">
+                        🎯 Target/Rumah: {formatRupiah(event.house_target_amount || 0)}
+                      </span>
+                    ) : (
+                      <span className="px-2.5 py-0.5 rounded-full border bg-sky-50 text-sky-700 border-sky-200 font-medium">
+                        📊 Tanpa Target Nominal
+                      </span>
+                    )}
+
+                    {showCommitteeInfo && (
+                      event.is_finance_viewable_by_warga ? (
+                        <span className="px-2.5 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold">
+                          🌐 Terbuka ke Warga
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-0.5 rounded-full border bg-stone-100 text-stone-600 border-stone-200 font-medium">
+                          🔒 Internal Panitia
+                        </span>
+                      )
+                    )}
+                  </div>
 
                   {/* Documentation Link Preview */}
                   {event.documentation_url && (
@@ -345,36 +525,52 @@ export default function Events() {
                     </div>
                   )}
 
-                  {/* Committee status highlights */}
-                  <div className="mt-3 flex flex-wrap gap-2 text-xs">
-                    {isMembersLoading ? (
-                      <>
-                        <span className="px-2 py-0.5 rounded border bg-forest-50 text-forest-600 border-forest-200">
-                          👑 Ketua: <span className="text-forest-400 italic">Memuat...</span>
-                        </span>
-                        <span className="px-2 py-0.5 rounded border bg-forest-50 text-forest-600 border-forest-200">
-                          💰 Bendahara: <span className="text-forest-400 italic">Memuat...</span>
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className={`px-2 py-0.5 rounded border ${leader ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-red-50 text-red-700 border-red-200'}`}>
-                          {leader ? `👑 Ketua: ${leaderName}` : '⚠️ Ketua belum di-assign'}
-                        </span>
-                        <span className={`px-2 py-0.5 rounded border ${treasurers.length > 0 ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-red-50 text-red-700 border-red-200'}`}>
-                          {treasurers.length > 0 ? `💰 Bendahara: ${treasurerNames.join(', ')}` : '⚠️ Bendahara belum di-assign'}
-                        </span>
-                      </>
-                    )}
-                  </div>
+                  {/* Committee status highlights (only for staff/panitia) */}
+                  {showCommitteeInfo && (
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                      {isMembersLoading ? (
+                        <>
+                          <span className="px-2 py-0.5 rounded border bg-forest-50 text-forest-600 border-forest-200">
+                            👑 Ketua: <span className="text-forest-400 italic">Memuat...</span>
+                          </span>
+                          <span className="px-2 py-0.5 rounded border bg-forest-50 text-forest-600 border-forest-200">
+                            💰 Bendahara: <span className="text-forest-400 italic">Memuat...</span>
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className={`px-2 py-0.5 rounded border ${leader ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-red-50 text-red-700 border-red-200'}`}>
+                            {leader ? `👑 Ketua: ${leaderName}` : '⚠️ Ketua belum di-assign'}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded border ${treasurers.length > 0 ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-red-50 text-red-700 border-red-200'}`}>
+                            {treasurers.length > 0 ? `💰 Bendahara: ${treasurerNames.join(', ')}` : '⚠️ Bendahara belum di-assign'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-4 pt-4 border-t border-forest-100">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Link className="pv-btn-primary py-1.5 text-xs" to={`/events/${event.id}`}>Lihat Keuangan</Link>
-                    <button type="button" className="pv-btn-ghost py-1.5 text-xs" onClick={() => toggleMembers(event.id)}>
-                      {expandedEvents[event.id] ? 'Tutup Panitia' : 'Kelola Panitia'}
-                    </button>
+                    <Link className="pv-btn-primary py-1.5 text-xs" to={`/events/${event.id}`}>
+                      {showCommitteeInfo || isEventTreasurer ? 'Lihat Keuangan' : 'Lihat Keuangan Berjalan'}
+                    </Link>
+                    {showCommitteeInfo && (
+                      <button type="button" className="pv-btn-ghost py-1.5 text-xs" onClick={() => toggleMembers(event.id)}>
+                        {expandedEvents[event.id] ? 'Tutup Panitia' : 'Kelola Panitia'}
+                      </button>
+                    )}
+                    {canManageMaster && event.has_house_target && (
+                      <button
+                        type="button"
+                        disabled={loadingTargetModal}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gold-50 hover:bg-gold-100 text-gold-800 border border-gold-200 disabled:opacity-50"
+                        onClick={() => openTargetsModal(event)}
+                      >
+                        {loadingTargetModal ? 'Memuat...' : '🎯 Atur Target Rumah'}
+                      </button>
+                    )}
                     {canManageMaster && (
                       <div className="ml-auto flex items-center gap-2">
                         <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => {
@@ -395,6 +591,9 @@ export default function Events() {
                             description: event.description || '',
                             documentation_url: event.documentation_url || '',
                             status: event.status || 'draft',
+                            has_house_target: Boolean(event.has_house_target),
+                            house_target_amount: event.house_target_amount != null ? String(event.house_target_amount) : '',
+                            is_finance_viewable_by_warga: Boolean(event.is_finance_viewable_by_warga),
                           });
                           setShowForm(true);
                         }}>Edit</button>
@@ -404,7 +603,7 @@ export default function Events() {
                   </div>
 
                   {/* Panel Pengelolaan Anggota / Panitia */}
-                  {expandedEvents[event.id] && (
+                  {showCommitteeInfo && expandedEvents[event.id] && (
                     <div className="mt-4 rounded-xl bg-forest-50 p-4 border border-forest-200">
                       <div className="flex items-center justify-between mb-3">
                         <p className="text-xs font-bold uppercase tracking-wide text-forest-800">Susunan Kepanitiaan Event</p>
@@ -424,7 +623,7 @@ export default function Events() {
                         <div className="space-y-2 mb-4">
                           {eventMembers.map((member) => {
                             const badge = formatRoleBadge(member.assignment_role, member.custom_role_title);
-                            const memberName = member.profile_name || users.find(u => u.id === member.profile_id)?.full_name || member.profile_id;
+                            const memberName = member.profile_name || users.find((u) => u.id === member.profile_id)?.full_name || member.profile_id;
                             return (
                               <div key={member.id} className="flex items-center justify-between gap-2 p-2 bg-white rounded-lg border border-forest-100 text-sm">
                                 <div>
@@ -494,8 +693,11 @@ export default function Events() {
                     </div>
                   )}
 
-                  {!canManageMaster && canManage && (
+                  {!canManageMaster && isPengurusOrAbove && canManage && (
                     <p className="mt-3 text-xs text-forest-500">Akses Anda: {isFinanceManager ? 'Pengelola Keuangan Global' : 'Panitia Event Terdaftar'}.</p>
+                  )}
+                  {!isPengurusOrAbove && isEventTreasurer && (
+                    <p className="mt-3 text-xs text-emerald-700 font-medium">Akses Anda: Bendahara Event.</p>
                   )}
                 </div>
               </article>
@@ -503,6 +705,17 @@ export default function Events() {
           })}
         </div>
       )}
+
+      <EventUnitTargetsModal
+        open={Boolean(targetModalEvent)}
+        onClose={() => setTargetModalEvent(null)}
+        event={targetModalEvent}
+        token={token}
+        units={targetModalUnits}
+        residents={targetModalResidents}
+        existingTargets={targetModalExisting}
+        onSaved={load}
+      />
     </div>
   );
 }

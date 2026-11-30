@@ -294,9 +294,17 @@ const validatePayload = node({
         "} else {\n" +
         "  return [{ json: failure(400, 'VALIDATION_ERROR', 'Scope tidak valid.') }];\n" +
         "}\n" +
+        "const rawUnitId = payload.unit_id;\n" +
+        "let parsedUnitId = null;\n" +
+        "if (rawUnitId !== undefined && rawUnitId !== null && rawUnitId !== '' && rawUnitId !== 'null' && rawUnitId !== 'undefined') {\n" +
+        "  const n = Number(rawUnitId);\n" +
+        "  if (!Number.isInteger(n) || n <= 0) return [{ json: failure(400, 'VALIDATION_ERROR', 'unit_id tidak valid.') }];\n" +
+        "  parsedUnitId = n;\n" +
+        "}\n" +
         "const insertRow = {\n" +
         "  scope: payload.scope,\n" +
         "  event_id: payload.scope === 'event' ? payload.event_id : null,\n" +
+        "  unit_id: payload.scope === 'event' ? parsedUnitId : null,\n" +
         "  income_date: payload.income_date,\n" +
         "  category: payload.category,\n" +
         "  source_name: payload.source_name,\n" +
@@ -345,6 +353,7 @@ const insertIncome = node({
         fieldValues: [
           { fieldId: 'scope', fieldValue: expr('{{ $json.insertRow.scope }}') },
           { fieldId: 'event_id', fieldValue: expr('{{ $json.insertRow.event_id }}') },
+          { fieldId: 'unit_id', fieldValue: expr('{{ $json.insertRow.unit_id }}') },
           { fieldId: 'income_date', fieldValue: expr('{{ $json.insertRow.income_date }}') },
           { fieldId: 'category', fieldValue: expr('{{ $json.insertRow.category }}') },
           { fieldId: 'source_name', fieldValue: expr('{{ $json.insertRow.source_name }}') },
