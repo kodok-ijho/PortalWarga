@@ -20,6 +20,7 @@ import {
   fetchResidents,
 } from '../services/dataService';
 import {
+  canDownloadAllEventReceipts,
   canManageEventFinance,
   canManageMasterEvent,
   formatDate,
@@ -195,20 +196,33 @@ export default function EventFinance() {
 
   useEffect(() => { load(); }, [load]);
 
+  const houseSummaryNameByUnitId = useMemo(() => {
+    const map = new Map();
+    for (const row of report?.houseSummary?.rows || []) {
+      if (row && row.unit_id != null && row.occupant_name) {
+        map.set(Number(row.unit_id), row.occupant_name);
+      }
+    }
+    return map;
+  }, [report?.houseSummary?.rows]);
+
   // Transform units and residents into distinct sorted dropdown options per house
   const residentOptions = useMemo(() => {
-    return buildNormalizedUnits(units, residents).map((u) => ({
-      id: u.unit_id,
-      label: u.occupant_name
-        ? `[${u.house_label}] ${u.occupant_name}`
-        : `[${u.house_label}] (Kosong / Belum terdata)`,
-      value: u.occupant_name ? `${u.occupant_name} - ${u.house_label}` : u.house_label,
-      block: u.block,
-      unit_number: u.unit_number,
-      houseLabel: u.house_label,
-      name: u.occupant_name,
-    }));
-  }, [residents, units]);
+    return buildNormalizedUnits(units, residents).map((u) => {
+      const displayName = houseSummaryNameByUnitId.get(u.unit_id) || u.occupant_name;
+      return {
+        id: u.unit_id,
+        label: displayName
+          ? `[${u.house_label}] ${displayName}`
+          : `[${u.house_label}] (Kosong / Belum terdata)`,
+        value: displayName ? `${displayName} - ${u.house_label}` : u.house_label,
+        block: u.block,
+        unit_number: u.unit_number,
+        houseLabel: u.house_label,
+        name: displayName,
+      };
+    });
+  }, [residents, units, houseSummaryNameByUnitId]);
 
   const assignment = (access?.events || []).find((item) => item.event_id === eventId);
   const isPublicFinanceView =
@@ -613,10 +627,20 @@ export default function EventFinance() {
     [profile, user, units, residents, report]
   );
 
+  const canDownloadAllReceipts = useMemo(
+    () =>
+      Boolean(report?.can_download_all_receipts) ||
+      canDownloadAllEventReceipts(
+        role,
+        assignment?.assignment_role || (assignment?.is_assigned ? 'coordinator_member' : null)
+      ),
+    [report?.can_download_all_receipts, role, assignment?.assignment_role, assignment?.is_assigned]
+  );
+
   const handleDownloadReceipt = (income, receiptMeta) => {
     if (!receiptMeta) return;
-    if (!accessibleUnitIds.has(Number(receiptMeta.unit_id))) {
-      toast.error('Kuitansi hanya dapat diunduh oleh pemilik atau warga yang menempati rumah terkait.');
+    if (!canDownloadAllReceipts && !accessibleUnitIds.has(Number(receiptMeta.unit_id))) {
+      toast.error('Kuitansi hanya dapat diunduh oleh pemilik/penghuni rumah terkait, panitia, pengurus, bendahara, atau admin.');
       return;
     }
     try {
@@ -720,8 +744,8 @@ export default function EventFinance() {
 
   const handleExportHouseCSV = () => {
     const rows = houseSummary.has_house_target
-      ? [['Blok', 'No Rumah', 'Rumah', 'Penghuni', 'Target', 'Sudah Dibayar', 'Sisa / Kurang', 'Status']]
-      : [['Blok', 'No Rumah', 'Rumah', 'Penghuni', 'Jumlah Setoran', 'Sudah Dibayar']];
+      ? [['Blok', 'No Rumah', 'Rumah', 'Penghuni / Pemilik', 'Target', 'Sudah Dibayar', 'Sisa / Kurang', 'Status']]
+      : [['Blok', 'No Rumah', 'Rumah', 'Penghuni / Pemilik', 'Jumlah Setoran', 'Sudah Dibayar']];
 
     displayedHouseRows.forEach((row) => {
       if (houseSummary.has_house_target) {
@@ -939,7 +963,7 @@ export default function EventFinance() {
                 <thead className="bg-forest-50 text-xs uppercase text-forest-500 font-semibold">
                   <tr>
                     <th className="px-5 py-3">No. Rumah</th>
-                    <th className="px-5 py-3">Penghuni</th>
+                    <th className="px-5 py-3">Penghuni / Pemilik</th>
                     {houseSummary.has_house_target ? (
                       <>
                         <th className="px-5 py-3 text-right">Target</th>
@@ -1298,7 +1322,7 @@ export default function EventFinance() {
                   const cleanDesc = stripStatusTags(income.description);
                   const receiptMeta = houseReceiptMap.get(income.id);
                   const canDownloadReceipt = Boolean(
-                    receiptMeta && accessibleUnitIds.has(Number(receiptMeta.unit_id))
+                    receiptMeta && (canDownloadAllReceipts || accessibleUnitIds.has(Number(receiptMeta.unit_id)))
                   );
                   return (
                     <tr key={income.id}>
@@ -1380,7 +1404,7 @@ export default function EventFinance() {
                                 : incStatus === 'rejected'
                                 ? 'Transaksi ditolak tidak memiliki kuitansi'
                                 : receiptMeta
-                                ? 'Kuitansi hanya dapat diunduh oleh pemilik atau warga yang menempati rumah ini'
+                                ? 'Kuitansi hanya dapat diunduh oleh pemilik/penghuni rumah terkait, panitia, pengurus, bendahara, atau admin'
                                 : 'Kuitansi khusus pembayaran rumah yang terverifikasi'
                             }
                           >

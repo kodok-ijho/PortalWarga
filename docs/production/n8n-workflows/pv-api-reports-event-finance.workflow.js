@@ -406,6 +406,16 @@ const sortedUnits = [...units].sort((a, b) => {
   if (uc !== 0) return uc;
   return Number(a.id) - Number(b.id);
 });
+const pickPreferredProfile = (cands) => {
+  const valid = (cands || []).filter(p => p && p.full_name && String(p.full_name).trim());
+  if (!valid.length) return null;
+  return (
+    valid.find(r => r.is_active && r.approval_status === 'approved' && !/test|uji coba/i.test(r.full_name || '')) ||
+    valid.find(r => r.is_active && !/test|uji coba/i.test(r.full_name || '')) ||
+    valid.find(r => !/test|uji coba/i.test(r.full_name || '')) ||
+    valid[0]
+  );
+};
 for (const u of sortedUnits) {
   const block = String(u.block || '').trim();
   const unitNumber = String(u.unit_number || '').trim();
@@ -413,9 +423,17 @@ for (const u of sortedUnits) {
   if (seenHouseKeys.has(key)) continue;
   seenHouseKeys.add(key);
   const unitProfiles = profiles.filter(p => String(p.unit_id) === String(u.id) && p.full_name);
-  let chosen = unitProfiles.find(r => r.is_active && r.approval_status === 'approved' && !/test|uji coba/i.test(r.full_name || ''));
-  if (!chosen) chosen = unitProfiles.find(r => r.is_active && !/test|uji coba/i.test(r.full_name || ''));
-  if (!chosen) chosen = unitProfiles.find(r => !/test|uji coba/i.test(r.full_name || '')) || unitProfiles[0] || null;
+  const occupantCandidates = unitProfiles.filter(r => {
+    const st = String(r.occupancy_status || '').trim();
+    if (st === 'owner_vacant' || st === 'owner_rented') return false;
+    return r.is_active !== false;
+  });
+  const tenantCandidates = occupantCandidates.filter(r => String(r.occupancy_status || '').trim() === 'tenant');
+  const chosenOccupant = pickPreferredProfile(tenantCandidates) || pickPreferredProfile(occupantCandidates);
+  const chosenOwner = (u.owner_id ? profileMap.get(u.owner_id) : null) || pickPreferredProfile(unitProfiles.filter(r => String(r.occupancy_status || '').trim().startsWith('owner_')));
+  const occName = (chosenOccupant?.full_name || '').trim();
+  const ownName = (chosenOwner?.full_name || '').trim();
+  const displayName = occName && ownName ? (occName.toLowerCase() === ownName.toLowerCase() ? occName : occName + ' / ' + ownName) : (occName || ownName || pickPreferredProfile(unitProfiles)?.full_name?.trim() || '');
   const houseLabel = block && unitNumber ? (block + ' no ' + unitNumber) : (block || unitNumber || ('Unit ' + u.id));
   normalizedUnits.push({
     unit_id: Number(u.id),
@@ -423,7 +441,7 @@ for (const u of sortedUnits) {
     unit_number: unitNumber,
     is_occupied: u.is_occupied !== false,
     house_label: houseLabel,
-    occupant_name: chosen?.full_name?.trim() || '',
+    occupant_name: displayName,
     label_no: (block + ' no ' + unitNumber).toLowerCase(),
     label_dash: (block + '-' + unitNumber).toLowerCase(),
   });
@@ -575,6 +593,7 @@ for (const p of profiles) {
   }
 }
 const accessibleUnitIds = Array.from(accessibleUnitIdSet);
+const canDownloadAllReceipts = ['pengurus', 'bendahara', 'admin', 'admin_viewer'].includes(actor.role) || isAssigned;
 
 const verifiedIncomes = filteredIncomes.filter(i => i.status === 'verified');
 const pendingIncome = filteredIncomes.filter(i => i.status === 'pending_verification').reduce((sum, i) => sum + Number(i.amount || 0), 0);
@@ -592,6 +611,7 @@ const response = {
         is_finance_viewable_by_warga: Boolean(event.is_finance_viewable_by_warga),
       },
       committee,
+      can_download_all_receipts: canDownloadAllReceipts,
       accessible_unit_ids: accessibleUnitIds,
       unitTargets: targetRows,
       houseSummary: {

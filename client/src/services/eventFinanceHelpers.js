@@ -7,6 +7,8 @@
  * - Per-house target, paid, remaining, and status aggregation
  */
 
+import { canDownloadAllEventReceipts } from './dataHelpers.js';
+
 const unitCollator = new Intl.Collator('id-ID', {
   numeric: true,
   sensitivity: 'base',
@@ -43,37 +45,70 @@ export function formatHouseLabel(unit) {
   return block || unitNumber || `Unit ${unit?.unit_id ?? unit?.id ?? ''}`.trim();
 }
 
+const TEST_NAME_RE = /test|uji coba/i;
+
+function pickPreferredProfile(candidates = []) {
+  const valid = (candidates || []).filter((p) => p && p.full_name && String(p.full_name).trim());
+  if (valid.length === 0) return null;
+
+  return (
+    valid.find((r) => r.is_active && r.approval_status === 'approved' && !TEST_NAME_RE.test(r.full_name || '')) ||
+    valid.find((r) => r.is_active && !TEST_NAME_RE.test(r.full_name || '')) ||
+    valid.find((r) => !TEST_NAME_RE.test(r.full_name || '')) ||
+    valid[0]
+  );
+}
+
+/**
+ * Mengembalikan nama tampil untuk sebuah unit rumah dengan format "nama penghuni / nama pemilik".
+ * Jika penghuni dan pemilik adalah orang yang sama (atau hanya salah satu yang terdata), cukup tampilkan satu nama.
+ */
 export function pickUnitOccupantName(unit, residents = []) {
   const unitId = String(unit?.unit_id ?? unit?.id ?? '');
-  const unitResidents = (residents || []).filter(
-    (r) => r && String(r.unit_id) === unitId && r.full_name
+  const allResidents = (residents || []).filter((r) => r && r.full_name);
+  const unitResidents = allResidents.filter((r) => String(r.unit_id) === unitId);
+
+  const occupantCandidates = unitResidents.filter((r) => {
+    const st = String(r.occupancy_status || '').trim();
+    if (st === 'owner_vacant' || st === 'owner_rented') return false;
+    return r.is_active !== false;
+  });
+  const tenantCandidates = occupantCandidates.filter(
+    (r) => String(r.occupancy_status || '').trim() === 'tenant'
   );
+  const chosenOccupant =
+    pickPreferredProfile(tenantCandidates) ||
+    pickPreferredProfile(occupantCandidates);
 
-  let chosenResident = unitResidents.find(
-    (r) => r.is_active && r.approval_status === 'approved' && !/test|uji coba/i.test(r.full_name || '')
+  const ownerFromUnitId =
+    unit?.owner_id !== undefined && unit?.owner_id !== null && unit?.owner_id !== ''
+      ? allResidents.find(
+          (r) =>
+            String(r.id) === String(unit.owner_id) ||
+            String(r.profile_id || '') === String(unit.owner_id)
+        )
+      : null;
+  const ownerStatusCandidates = unitResidents.filter((r) =>
+    String(r.occupancy_status || '').trim().startsWith('owner_')
   );
+  const chosenOwner = ownerFromUnitId || pickPreferredProfile(ownerStatusCandidates);
 
-  if (!chosenResident) {
-    chosenResident = unitResidents.find(
-      (r) => r.is_active && !/test|uji coba/i.test(r.full_name || '')
-    );
+  const unitOccupantFallback =
+    unit?._occupant?.full_name && !String(unit?._occupant?.occupancy_status || '').startsWith('owner_')
+      ? String(unit._occupant.full_name).trim()
+      : '';
+  const unitAnyOccupantFallback = unit?._occupant?.full_name ? String(unit._occupant.full_name).trim() : '';
+
+  const occName = (chosenOccupant?.full_name || unitOccupantFallback || '').trim();
+  const ownName = (chosenOwner?.full_name || unit?.owner?.full_name || '').trim();
+
+  if (occName && ownName) {
+    return occName.toLowerCase() === ownName.toLowerCase() ? occName : `${occName} / ${ownName}`;
   }
+  if (occName) return occName;
+  if (ownName) return ownName;
 
-  if (!chosenResident) {
-    chosenResident = unitResidents.find(
-      (r) => !/test|uji coba/i.test(r.full_name || '')
-    );
-  }
-
-  const occupantNameFromUnit = unit?._occupant?.full_name
-    ? String(unit._occupant.full_name).trim()
-    : '';
-
-  if (!chosenResident && !occupantNameFromUnit && unitResidents.length > 0) {
-    chosenResident = unitResidents[0];
-  }
-
-  return chosenResident?.full_name?.trim() || occupantNameFromUnit || '';
+  return pickPreferredProfile(unitResidents)?.full_name?.trim() || unitAnyOccupantFallback || '';
 }
 
 export function buildNormalizedUnits(units = [], residents = []) {
@@ -427,7 +462,7 @@ export function buildHouseIncomeReceiptMap({
         income_id: inc.id,
         unit_id: uid,
         house_label: unitInfo?.house_label || summaryRow?.house_label || '-',
-        occupant_name: unitInfo?.occupant_name || summaryRow?.occupant_name || '-',
+        occupant_name: summaryRow?.occupant_name || unitInfo?.occupant_name || '-',
         payment_sequence: idx + 1,
         house_payment_count: totalCount,
         cumulative_paid_up_to_this: runningPaid,
@@ -537,10 +572,14 @@ export function getAccessibleUnitIdsForUser({
 }
 
 /**
- * Memastikan kuitansi rumah tertentu hanya dapat diunduh oleh pemilik atau warga yang menempati rumah tsb.
+ * Memastikan kuitansi rumah tertentu dapat diunduh oleh pemilik atau penghuni rumah terkait,
+ * maupun oleh pengurus, panitia event, bendahara, dan admin untuk seluruh warga.
  */
 export function canDownloadHouseEventReceipt({
   unitId,
+  role = null,
+  assignmentRole = null,
+  isCommitteeMember = false,
   profile = null,
   user = null,
   units = [],
@@ -550,5 +589,15 @@ export function canDownloadHouseEventReceipt({
   if (unitId === undefined || unitId === null || unitId === '') return false;
   const numericUnitId = Number(unitId);
   if (!Number.isFinite(numericUnitId)) return false;
+
+  const effectiveRole = role ?? profile?.role ?? null;
+  if (
+    Boolean(report?.can_download_all_receipts) ||
+    isCommitteeMember ||
+    canDownloadAllEventReceipts(effectiveRole, assignmentRole)
+  ) {
+    return true;
+  }
+
   return getAccessibleUnitIdsForUser({ profile, user, units, residents, report }).has(numericUnitId);
 }

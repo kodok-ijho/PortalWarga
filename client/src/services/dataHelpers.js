@@ -205,6 +205,11 @@ export function canManageEventFinance(role, assignmentRole = null, isReadOnly = 
   return assignmentRole === 'event_treasurer';
 }
 
+export function canDownloadAllEventReceipts(role, assignmentRole = null) {
+  if (hasMinRole(role, 'pengurus')) return true;
+  return ['event_leader', 'event_treasurer', 'coordinator_member'].includes(assignmentRole);
+}
+
 export function canViewIncomes(role) {
   return hasMinRole(role, 'pengurus');
 }

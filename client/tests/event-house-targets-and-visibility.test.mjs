@@ -7,6 +7,7 @@ import {
   isValidDisplayUnit,
   compareUnitsByBlockAndNumber,
   formatHouseLabel,
+  pickUnitOccupantName,
   buildNormalizedUnits,
   parseIncomeVerificationStatus,
   stripStatusTags,
@@ -34,6 +35,7 @@ import {
   canViewEvents,
   canManageMasterEvent,
   canManageEventFinance,
+  canDownloadAllEventReceipts,
 } from '../src/services/dataHelpers.js';
 import {
   listDemoEvents,
@@ -599,25 +601,68 @@ assert.equal(
   false
 );
 
-// Non-owner, non-occupant (neighbor / treasurer / admin without owning that unit) CANNOT download
+// Non-panitia neighbor (unrelated unit) CANNOT download other house's receipt
 assert.equal(
   canDownloadHouseEventReceipt({
     unitId: 101,
+    role: 'warga',
+    profile: { id: 'neighbor-cb2-1', role: 'warga', unit_id: 99 },
+    units: scopedUnits,
+    residents: scopedResidents,
+  }),
+  false
+);
+
+// Pengurus, panitia (committee), bendahara, and admin CAN download all residents' receipts
+assert.equal(
+  canDownloadHouseEventReceipt({
+    unitId: 101,
+    role: 'pengurus',
+    profile: { id: 'pengurus-99', role: 'pengurus', unit_id: 99 },
+    units: scopedUnits,
+    residents: scopedResidents,
+  }),
+  true
+);
+assert.equal(
+  canDownloadHouseEventReceipt({
+    unitId: 101,
+    role: 'bendahara',
     profile: { id: 'treasurer-cb2-1', role: 'bendahara', unit_id: 99 },
     units: scopedUnits,
     residents: scopedResidents,
   }),
-  false
+  true
 );
 assert.equal(
   canDownloadHouseEventReceipt({
     unitId: 101,
+    role: 'admin',
     profile: { id: 'admin-no-unit', role: 'admin', unit_id: null },
     units: scopedUnits,
     residents: scopedResidents,
   }),
-  false
+  true
 );
+for (const committeeRole of ['event_leader', 'event_treasurer', 'coordinator_member']) {
+  assert.equal(
+    canDownloadHouseEventReceipt({
+      unitId: 101,
+      role: 'warga',
+      assignmentRole: committeeRole,
+      profile: { id: 'panitia-warga', role: 'warga', unit_id: 99 },
+      units: scopedUnits,
+      residents: scopedResidents,
+    }),
+    true,
+    `Committee role ${committeeRole} must be allowed to download all receipts`
+  );
+}
+assert.equal(canDownloadAllEventReceipts('warga', null), false);
+assert.equal(canDownloadAllEventReceipts('warga', 'coordinator_member'), true);
+assert.equal(canDownloadAllEventReceipts('pengurus', null), true);
+assert.equal(canDownloadAllEventReceipts('bendahara', null), true);
+assert.equal(canDownloadAllEventReceipts('admin', null), true);
 
 // Inactive ex-tenant with no active unit_id CANNOT download
 assert.equal(
@@ -725,5 +770,47 @@ for (const relWorkflowPath of [
   const wfContent = await readFile(path.join(repoRoot, relWorkflowPath), 'utf8');
   assert.ok(wfContent.includes('isHiddenDraftForWarga'), `${relWorkflowPath} must block draft events for warga`);
 }
+
+// ── 9. House Display Name ("nama penghuni / nama pemilik") ───────────────────
+
+const ownerOccupiedName = pickUnitOccupantName(
+  { id: 2, block: 'A', unit_number: '02', owner_id: 'demo-warga' },
+  [
+    { id: 'demo-warga', unit_id: 2, full_name: 'Siti Rahayu', occupancy_status: 'owner_occupied', is_active: true, approval_status: 'approved' },
+  ]
+);
+assert.equal(ownerOccupiedName, 'Siti Rahayu', 'Owner occupying own home must not duplicate name');
+
+const rentedWithOwnerSameUnit = pickUnitOccupantName(
+  { id: 3, block: 'A', unit_number: '03', owner_id: 'p-4' },
+  [
+    { id: 'p-4', unit_id: 3, full_name: 'Ahmad Hidayat', occupancy_status: 'owner_rented', is_active: true, approval_status: 'approved' },
+    { id: 'p-4b', unit_id: 3, full_name: 'Eko Prasetyo', occupancy_status: 'tenant', is_active: true, approval_status: 'approved' },
+  ]
+);
+assert.equal(rentedWithOwnerSameUnit, 'Eko Prasetyo / Ahmad Hidayat', 'Rented home must format as "penghuni / pemilik"');
+
+const rentedWithAbsentOwner = pickUnitOccupantName(
+  { id: 4, block: 'A', unit_number: '04', owner_id: 'owner-4' },
+  [
+    { id: 'owner-4', unit_id: null, full_name: 'Hendra Wijaya', occupancy_status: 'owner_rented', is_active: true, approval_status: 'approved' },
+    { id: 'tenant-4', unit_id: 4, full_name: 'Rani Putri', occupancy_status: 'tenant', is_active: true, approval_status: 'approved' },
+  ]
+);
+assert.equal(rentedWithAbsentOwner, 'Rani Putri / Hendra Wijaya', 'Must pair tenant with owner matched via unit.owner_id');
+
+const vacantOwnerName = pickUnitOccupantName(
+  { id: 10, block: 'A', unit_number: '10', owner_id: 'owner-10' },
+  [
+    { id: 'owner-10', unit_id: 10, full_name: 'Pak Dani', occupancy_status: 'owner_vacant', is_active: true, approval_status: 'approved' },
+  ]
+);
+assert.equal(vacantOwnerName, 'Pak Dani', 'Vacant owned home falls back cleanly to owner name alone');
+
+assert.ok(eventFinanceJsx.includes('Penghuni / Pemilik'));
+assert.ok(
+  eventFinanceJsx.includes('canDownloadAllEventReceipts')
+  && eventFinanceJsx.includes('canDownloadAllReceipts')
+);
 
 console.log('PASS: event-house-targets-and-visibility tests passed');
