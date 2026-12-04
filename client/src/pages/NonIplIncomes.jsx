@@ -9,17 +9,22 @@ import {
   approveNonIplIncome,
   rejectNonIplIncome,
   createNonIplQrisPayment,
+  verifyQrisPayment,
+  cancelEventQrisPayment,
   QRIS_FEE_RATE,
   fetchEvents,
   fetchMyEventAccess,
   fetchNonIplIncomes,
+  IS_DEMO,
 } from '../services/dataService';
 import {
   canManageGeneralExpenses,
+  canVerifyEventIncome,
   formatDate,
   formatRupiah,
   isBendaharaOrAbove,
 } from '../services/dataHelpers';
+import { parseIncomeVerificationStatus, stripStatusTags } from '../services/eventFinanceHelpers';
 import { AiOutlineCheck, AiOutlineClose, AiOutlineEye, AiOutlineClockCircle } from 'react-icons/ai';
 
 const EMPTY_FORM = {
@@ -132,15 +137,21 @@ export default function NonIplIncomes() {
         const totalAmount = baseAmount + qrisFee;
         const desc = `${form.category} - ${form.source_name} (${form.scope === 'event' ? getEventName(form.event_id) : 'Kas Umum'})`;
         const qrisData = await createNonIplQrisPayment(token, {
+          scope: form.scope,
+          event_id: form.scope === 'event' ? form.event_id : null,
+          income_date: form.income_date,
+          source_name: form.source_name.trim(),
           amount: baseAmount,
           base_amount: baseAmount,
           qris_fee_amount: qrisFee,
-          description: desc,
-          category: form.category,
+          description: form.description.trim() || desc,
+          category: form.category.trim(),
           provider: 'doku',
+          recorded_by: profile?.id || null,
         });
 
         setQrisCheckoutData({
+          ...qrisData,
           order_id: qrisData.parent_order_id,
           parent_order_id: qrisData.parent_order_id,
           doku_reference_no: qrisData.doku_reference_no,
@@ -152,8 +163,7 @@ export default function NonIplIncomes() {
           qr_content: qrisData.qr_content,
           provider: qrisData.provider || 'doku',
           category: form.category,
-          description: desc,
-          formPayload: { ...form, amount: baseAmount },
+          description: form.description.trim() || desc,
         });
       } catch (err) {
         toast.error(err.message || 'Gagal memproses pembayaran QRIS DOKU.');
@@ -163,8 +173,14 @@ export default function NonIplIncomes() {
       return;
     }
 
-    // Transfer Bank requires receipt proof upload
-    if (form.payment_method === 'bank_transfer' && !file && !editingId) {
+    // Transfer Bank requires receipt proof upload for non-verifier
+    const selectedEventAssign = (access.events || []).find((item) => item.event_id === form.event_id);
+    const isDirectVerifier =
+      form.scope === 'general'
+        ? canManageGeneral
+        : canVerifyEventIncome(role, selectedEventAssign?.assignment_role || null, { isReadOnly });
+
+    if (form.payment_method === 'bank_transfer' && !file && !editingId && !isDirectVerifier) {
       toast.error('Wajib mengunggah foto / screenshot bukti transfer bank.');
       return;
     }
@@ -178,6 +194,7 @@ export default function NonIplIncomes() {
         file,
         is_warga: isWarga,
         role,
+        assignment_role: selectedEventAssign?.assignment_role || null,
         recorded_by: profile?.id || null,
       };
 
@@ -185,11 +202,12 @@ export default function NonIplIncomes() {
         await updateNonIplIncome(token, editingId, payload);
         toast.success('Pemasukan non-IPL berhasil diperbarui.');
       } else {
-        await createNonIplIncome(token, payload);
-        if (isWarga) {
-          toast.success('Bukti transfer berhasil dikirim! Menunggu verifikasi dari Bendahara / Admin.');
+        const created = await createNonIplIncome(token, payload);
+        const createdStatus = parseIncomeVerificationStatus(created);
+        if (createdStatus === 'verified' || isDirectVerifier) {
+          toast.success('Pemasukan non-IPL berhasil dicatat dan langsung terverifikasi.');
         } else {
-          toast.success('Pemasukan non-IPL berhasil dicatat.');
+          toast.success('Bukti transfer berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.');
         }
       }
 
@@ -208,22 +226,45 @@ export default function NonIplIncomes() {
     }
   };
 
-  // QRIS Checkout Confirmation (when user finishes paying in modal)
+  // QRIS Checkout Confirmation: verify server-side (DOKU inquiry/webhook), never auto-create verified from frontend
   const handleQrisPaymentConfirm = async () => {
     if (!qrisCheckoutData) return;
     try {
-      const payload = {
-        ...qrisCheckoutData.formPayload,
-        payment_method: 'qris',
-        reference_number: qrisCheckoutData.order_id,
-        event_id: qrisCheckoutData.formPayload.scope === 'event' ? qrisCheckoutData.formPayload.event_id : null,
-        is_warga: isWarga,
-        role,
-        recorded_by: profile?.id || null,
-      };
+      let verification = null;
+      let transactionStatus = '';
+      let fraudStatus = '';
+      const checkoutProvider = qrisCheckoutData.provider || 'doku';
 
-      await createNonIplIncome(token, payload);
-      toast.success('Pembayaran QRIS berhasil! Transaksi Anda telah dicatat.');
+      if (IS_DEMO || qrisCheckoutData.demo) {
+        verification = await verifyQrisPayment(token, {
+          parent_order_id: qrisCheckoutData.parent_order_id,
+          provider: checkoutProvider,
+        });
+        transactionStatus = String(verification?.transaction_status || 'settlement').toLowerCase();
+        fraudStatus = String(verification?.fraud_status || 'accept').toLowerCase();
+      } else {
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          verification = await verifyQrisPayment(token, {
+            parent_order_id: qrisCheckoutData.parent_order_id,
+            provider: checkoutProvider,
+          });
+          transactionStatus = String(verification?.transaction_status || '').toLowerCase();
+          fraudStatus = String(verification?.fraud_status || '').toLowerCase();
+          if (transactionStatus !== 'pending' || attempt === 5) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 3000));
+        }
+      }
+
+      if (transactionStatus === 'settlement' || (transactionStatus === 'capture' && fraudStatus === 'accept')) {
+        toast.success('Pembayaran QRIS terverifikasi otomatis oleh sistem!');
+      } else if (transactionStatus === 'pending') {
+        toast.info('Sistem belum menerima konfirmasi lunas. Status akan diperbarui otomatis saat pembayaran selesai.');
+      } else if (['expire', 'cancel', 'deny', 'failure'].includes(transactionStatus)) {
+        toast.warning('Pembayaran QRIS tidak berhasil. Anda dapat mencoba lagi.');
+      } else {
+        toast.info('Status pembayaran QRIS sedang diverifikasi oleh sistem.');
+      }
+
       setQrisCheckoutData(null);
       setForm({
         ...EMPTY_FORM,
@@ -232,15 +273,29 @@ export default function NonIplIncomes() {
       });
       await load();
     } catch (error) {
-      toast.error(error.message || 'Gagal menyelesaikan transaksi QRIS.');
+      toast.error(error.message || 'Gagal memeriksa status transaksi QRIS.');
     }
+  };
+
+  const handleQrisPaymentCancel = async () => {
+    const orderId = qrisCheckoutData?.parent_order_id;
+    const incomeId = qrisCheckoutData?.income_id;
+    setQrisCheckoutData(null);
+    if (orderId || incomeId) {
+      await cancelEventQrisPayment(token, { parent_order_id: orderId, income_id: incomeId }).catch(() => null);
+    }
+    toast.info('Pembayaran QRIS dibatalkan.');
+    await load();
   };
 
   // Verification: Approve
   const handleApprove = async (income) => {
     if (!window.confirm(`Verifikasi dan terima pembayaran non-IPL sebesar ${formatRupiah(income.amount)} dari ${income.source_name}?`)) return;
     try {
-      await approveNonIplIncome(token, { income_id: income.id });
+      await approveNonIplIncome(token, {
+        income_id: income.id,
+        verifiedBy: profile?.full_name || 'Bendahara / Admin',
+      });
       toast.success('Pembayaran non-IPL berhasil diverifikasi.');
       await load();
     } catch (error) {
@@ -260,6 +315,7 @@ export default function NonIplIncomes() {
       await rejectNonIplIncome(token, {
         income_id: rejectingItem.id,
         reason: rejectionReason.trim(),
+        rejectedBy: profile?.full_name || 'Bendahara / Admin',
       });
       toast.success('Pembayaran non-IPL telah ditolak.');
       setRejectingItem(null);
@@ -283,14 +339,21 @@ export default function NonIplIncomes() {
   };
 
   // Filters & Tabs calculation
-  const pendingCount = useMemo(() => {
-    return rows.filter((r) => r.status === 'pending_verification').length;
+  const visibleRows = useMemo(() => {
+    return (rows || []).filter(
+      (r) => !['pending_qris', 'cancelled', 'expired', 'failed'].includes(parseIncomeVerificationStatus(r))
+    );
   }, [rows]);
 
+  const pendingCount = useMemo(() => {
+    return visibleRows.filter((r) => parseIncomeVerificationStatus(r) === 'pending_verification').length;
+  }, [visibleRows]);
+
   const filteredRows = useMemo(() => {
-    return rows.filter((row) => {
+    return visibleRows.filter((row) => {
+      const rowStatus = parseIncomeVerificationStatus(row);
       // Tab filter
-      if (activeTab !== 'all' && (row.status || 'verified') !== activeTab) return false;
+      if (activeTab !== 'all' && rowStatus !== activeTab) return false;
 
       // Scope filter
       if (filterScope !== 'all' && row.scope !== filterScope) return false;
@@ -298,12 +361,12 @@ export default function NonIplIncomes() {
 
       return true;
     });
-  }, [rows, activeTab, filterScope, filterEventId]);
+  }, [visibleRows, activeTab, filterScope, filterEventId]);
 
   const totalAmount = useMemo(() => {
     // Only count verified payments in total finance summary
     return filteredRows
-      .filter((r) => (r.status || 'verified') === 'verified')
+      .filter((r) => parseIncomeVerificationStatus(r) === 'verified')
       .reduce((sum, row) => sum + Number(row.amount || 0), 0);
   }, [filteredRows]);
 
@@ -606,7 +669,7 @@ export default function NonIplIncomes() {
             }`}
             onClick={() => setActiveTab('all')}
           >
-            Semua ({rows.length})
+            Semua ({visibleRows.length})
           </button>
           <button
             type="button"
@@ -705,8 +768,13 @@ export default function NonIplIncomes() {
               </thead>
               <tbody className="divide-y divide-forest-100">
                 {filteredRows.map((row) => {
-                  const isRowPending = row.status === 'pending_verification';
-                  const canVerifyRow = isStaff || (row.scope === 'event' && manageableEventIds.has(row.event_id));
+                  const rowStatus = parseIncomeVerificationStatus(row);
+                  const isRowPending = rowStatus === 'pending_verification';
+                  const rowAssign = (access.events || []).find((item) => item.event_id === row.event_id);
+                  const canVerifyRow =
+                    row.scope === 'general'
+                      ? isStaff
+                      : canVerifyEventIncome(role, rowAssign?.assignment_role || null, { isReadOnly });
 
                   return (
                     <tr key={row.id} className={isRowPending ? 'bg-amber-50/30' : ''}>
@@ -718,7 +786,7 @@ export default function NonIplIncomes() {
                           {row.scope === 'event' ? `🎪 ${getEventName(row.event_id)}` : '🏡 Kas Umum'}
                         </div>
                         <div className="font-semibold text-forest-900">{row.category}</div>
-                        <p className="text-xs text-forest-500 line-clamp-1">{row.description}</p>
+                        <p className="text-xs text-forest-500 line-clamp-1">{stripStatusTags(row.description)}</p>
                         {row.rejection_reason && (
                           <p className="text-xs text-red-600 mt-1 font-medium">
                             ⚠️ Alasan ditolak: {row.rejection_reason}
@@ -732,7 +800,7 @@ export default function NonIplIncomes() {
                         {getMethodBadge(row.payment_method)}
                       </td>
                       <td className="px-5 py-3">
-                        {getStatusBadge(row.status)}
+                        {getStatusBadge(rowStatus)}
                       </td>
                       <td className="px-5 py-3 text-right font-bold text-emerald-700 whitespace-nowrap">
                         {formatRupiah(row.amount)}
@@ -922,8 +990,8 @@ export default function NonIplIncomes() {
           data={qrisCheckoutData}
           title={qrisCheckoutData.category ? `QRIS ${qrisCheckoutData.category.toUpperCase()}` : 'PEMBAYARAN QRIS RESMI'}
           onConfirm={handleQrisPaymentConfirm}
-          onCancel={() => setQrisCheckoutData(null)}
-          onClose={() => setQrisCheckoutData(null)}
+          onCancel={handleQrisPaymentCancel}
+          onClose={handleQrisPaymentCancel}
         />
       )}
     </div>

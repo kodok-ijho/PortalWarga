@@ -137,13 +137,18 @@ export async function deactivateUser(token, id) {
 // DASHBOARD / HOME
 // =====================================================================
 
-export async function fetchDashboardData(token, { role, period } = {}) {
+export async function fetchDashboardData(token, { role, period, profileId } = {}) {
   if (IS_DEMO) {
     const mock = await getMockData();
+    const eventMock = await getEventMockData();
+    const pendingIplPaymentCount = mock.isStaffRole(role) ? mock.getPendingPayments().length : 0;
+    const pendingEventIncomeCount = eventMock.getPendingDemoEventIncomes({ role, profileId }).length;
     return {
       report: mock.computeReport(period),
       pendingRegistrationCount: mock.isStaffRole(role) ? mock.getPendingRegistrations().length : 0,
-      pendingPaymentCount: mock.isStaffRole(role) ? mock.getPendingPayments().length : 0,
+      pendingIplPaymentCount,
+      pendingEventIncomeCount,
+      pendingPaymentCount: pendingIplPaymentCount + pendingEventIncomeCount,
     };
   }
 
@@ -151,12 +156,13 @@ export async function fetchDashboardData(token, { role, period } = {}) {
   // without a period, so always provide a safe current-month default.
   const resolvedPeriod = period || new Date().toISOString().slice(0, 7);
   let pendingRegistrationCount = 0;
-  let pendingPaymentCount = 0;
+  let pendingIplPaymentCount = 0;
+  let pendingEventIncomeCount = 0;
   let report = null;
 
   try {
     const { isStaffRole, isBendaharaOrAbove } = await import('./dataHelpers.js');
-    
+
     // Fetch pending registrations (for staff)
     if (isStaffRole(role)) {
       try {
@@ -167,13 +173,13 @@ export async function fetchDashboardData(token, { role, period } = {}) {
       }
     }
 
-    // Fetch pending payments count (for all staff roles: pengurus, bendahara, admin)
+    // Fetch pending IPL payments count and monthly finance report (for staff)
     if (isStaffRole(role)) {
       try {
         const payments = await fetchPayments(token, {
           statuses: ['pending_verification', 'pending'],
         });
-        pendingPaymentCount = payments.filter((p) => isPendingVerificationStatus(p.status)).length;
+        pendingIplPaymentCount = payments.filter((p) => isPendingVerificationStatus(p.status)).length;
         const [yearStr, monthStr] = resolvedPeriod.split('-');
         const year = Number(yearStr);
         const month = Number(monthStr);
@@ -185,6 +191,29 @@ export async function fetchDashboardData(token, { role, period } = {}) {
         console.warn('Failed to load monthly finance report for dashboard:', err);
       }
     }
+
+    // Fetch pending event/non-IPL incomes for Admin, Bendahara, and active Event Treasurers
+    try {
+      const canSeeAllEvents = isBendaharaOrAbove(role);
+      const access = canSeeAllEvents
+        ? null
+        : await fetchMyEventAccess(token, { role, profileId }).catch(() => null);
+      const treasurerEventIds = new Set(
+        (access?.events || [])
+          .filter((item) => item && (item.assignment_role === 'event_treasurer' || item.can_manage_finance))
+          .map((item) => item.event_id)
+      );
+      if (canSeeAllEvents || treasurerEventIds.size > 0) {
+        const pendingIncomes = await fetchNonIplIncomes(token, { status: 'pending_verification' }).catch(() => []);
+        pendingEventIncomeCount = (pendingIncomes || []).filter((inc) => {
+          if (String(inc.status || '') !== 'pending_verification') return false;
+          if (canSeeAllEvents) return true;
+          return inc.scope === 'event' && treasurerEventIds.has(inc.event_id);
+        }).length;
+      }
+    } catch (err) {
+      console.warn('Failed to load pending event incomes for dashboard:', err);
+    }
   } catch (err) {
     console.error('Error in fetchDashboardData:', err);
   }
@@ -192,7 +221,9 @@ export async function fetchDashboardData(token, { role, period } = {}) {
   return {
     report,
     pendingRegistrationCount,
-    pendingPaymentCount,
+    pendingIplPaymentCount,
+    pendingEventIncomeCount,
+    pendingPaymentCount: pendingIplPaymentCount + pendingEventIncomeCount,
   };
 }
 
@@ -1307,7 +1338,23 @@ export async function createQrisPayment(token, { bill_ids, provider } = {}) {
 }
 
 // Create one QRIS checkout for Non-IPL / Donasi / Kegiatan.
-export async function createNonIplQrisPayment(token, { amount, base_amount, qris_fee_amount, description, category, provider } = {}) {
+export async function createNonIplQrisPayment(
+  token,
+  {
+    amount,
+    base_amount,
+    qris_fee_amount,
+    description,
+    category,
+    provider,
+    scope = 'event',
+    event_id = null,
+    unit_id = null,
+    income_date = null,
+    source_name = '',
+    recorded_by = null,
+  } = {}
+) {
   const base = Number(base_amount || amount || 0);
   if (!base || base <= 0) {
     throw new Error('Nominal pembayaran harus lebih dari 0.');
@@ -1317,27 +1364,33 @@ export async function createNonIplQrisPayment(token, { amount, base_amount, qris
   const normalizedProvider = normalizeQrisProvider(provider || 'doku');
 
   if (IS_DEMO) {
-    return {
-      provider: normalizedProvider,
-      provider_label: getQrisProviderLabel(normalizedProvider),
-      parent_order_id: `DEMO-NONIPL-${Date.now()}`,
-      base_amount: base,
-      qris_fee_amount: fee,
-      qris_fee_rate: QRIS_FEE_RATE,
-      total_amount: total,
-      qr_content: `00020101021226550012COM.DOKU.WWW011893600899000010181002061018100303UKE51440014ID.CO.QRIS.WWW0215ID10265631295470303UKE5204864153033605407${total.toFixed(2)}5802ID5921Palm Village - Social6005BOGOR61051691462440703A015033DEMO-NONIPL-${Date.now()}6304ABCD`,
-      demo: true,
-    };
+    const eventMock = await getEventMockData();
+    return eventMock.createDemoEventQrisOrder({
+      scope,
+      event_id,
+      unit_id,
+      income_date,
+      category,
+      source_name,
+      amount: base,
+      description,
+      recorded_by,
+    });
   }
 
   const data = await portalApiPost(qrisRoute(normalizedProvider, 'create'), {
     token,
     body: {
+      scope,
+      event_id,
+      unit_id,
+      income_date: income_date || new Date().toISOString().slice(0, 10),
+      source_name,
       amount: base,
       base_amount: base,
       description: description || category || 'Non-IPL Palm Village',
       category,
-      provider: normalizedProvider
+      provider: normalizedProvider,
     },
   });
 
@@ -1360,6 +1413,19 @@ export async function createNonIplQrisPayment(token, { amount, base_amount, qris
   };
 }
 
+// Cancel a pending QRIS or rejected/pending event income order.
+export async function cancelEventQrisPayment(token, { parent_order_id = null, income_id = null } = {}) {
+  if (!parent_order_id && !income_id) return null;
+  if (IS_DEMO) {
+    const eventMock = await getEventMockData();
+    return eventMock.cancelDemoEventQrisOrder({ parent_order_id, income_id });
+  }
+  return portalApiPost('/payments/cancel', {
+    token,
+    body: { parent_order_id, income_id },
+  });
+}
+
 // Reconcile the checkout against the active QRIS provider on the server. The
 // frontend never decides that a QRIS payment is completed by itself.
 export async function verifyQrisPayment(token, { parent_order_id, provider } = {}) {
@@ -1370,6 +1436,11 @@ export async function verifyQrisPayment(token, { parent_order_id, provider } = {
   const normalizedProvider = normalizeQrisProvider(provider);
 
   if (IS_DEMO) {
+    if (parentOrderId.startsWith('DEMO-EVT-QRIS-')) {
+      const eventMock = await getEventMockData();
+      const verified = eventMock.verifyDemoEventQrisOrder(parentOrderId);
+      if (verified) return verified;
+    }
     return {
       parent_order_id: parentOrderId,
       transaction_status: 'settlement',
@@ -1874,7 +1945,16 @@ function sanitizeUploadFields(fields = {}) {
 export async function createNonIplIncome(token, { file, ...payload }) {
   if (IS_DEMO) {
     const mock = await getEventMockData();
-    return mock.createDemoIncome({ ...payload, receipt_file_name: file?.name || null });
+    const previewUrl =
+      file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined' && file instanceof Blob
+        ? URL.createObjectURL(file)
+        : payload.receipt_file_url || null;
+    return mock.createDemoIncome({
+      ...payload,
+      receipt_file_name: file?.name || payload.receipt_file_name || null,
+      receipt_file_url: previewUrl,
+      receipt_file_mime_type: file?.type || payload.receipt_file_mime_type || null,
+    });
   }
   if (file) {
     return portalApiUpload('/incomes/create', {
@@ -1889,7 +1969,15 @@ export async function createNonIplIncome(token, { file, ...payload }) {
 export async function updateNonIplIncome(token, incomeId, { file, ...payload }) {
   if (IS_DEMO) {
     const mock = await getEventMockData();
-    return mock.updateDemoIncome(incomeId, { ...payload, receipt_file_name: file?.name || undefined });
+    const previewUrl =
+      file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined' && file instanceof Blob
+        ? URL.createObjectURL(file)
+        : undefined;
+    return mock.updateDemoIncome(incomeId, {
+      ...payload,
+      receipt_file_name: file?.name || undefined,
+      ...(previewUrl ? { receipt_file_url: previewUrl, receipt_file_mime_type: file?.type || undefined } : {}),
+    });
   }
   if (file) {
     return portalApiUpload('/incomes/update', {
@@ -1904,32 +1992,32 @@ export async function updateNonIplIncome(token, incomeId, { file, ...payload }) 
   });
 }
 
-export async function approveNonIplIncome(token, { income_id, note = '' }) {
+export async function approveNonIplIncome(token, { income_id, note = '', verifiedBy = 'Bendahara / Admin' }) {
   if (IS_DEMO) {
     const mock = await getEventMockData();
-    return mock.approveDemoIncome(income_id, { verifiedBy: 'Staff / Pengurus', note });
+    return mock.approveDemoIncome(income_id, { verifiedBy, note });
   }
-  return portalApiPost('/incomes/update', {
+  return portalApiPost('/incomes/verify', {
     token,
     body: {
       income_id,
-      status: 'verified',
-      verification_note: note,
+      decision: 'approve',
+      note,
     },
   });
 }
 
-export async function rejectNonIplIncome(token, { income_id, reason = '' }) {
+export async function rejectNonIplIncome(token, { income_id, reason = '', rejectedBy = 'Bendahara / Admin' }) {
   if (IS_DEMO) {
     const mock = await getEventMockData();
-    return mock.rejectDemoIncome(income_id, { rejectedBy: 'Staff / Pengurus', reason });
+    return mock.rejectDemoIncome(income_id, { rejectedBy, reason });
   }
-  return portalApiPost('/incomes/update', {
+  return portalApiPost('/incomes/verify', {
     token,
     body: {
       income_id,
-      status: 'rejected',
-      rejection_reason: reason,
+      decision: 'reject',
+      reason,
     },
   });
 }

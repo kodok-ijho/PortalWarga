@@ -371,18 +371,37 @@ if (isHiddenDraftForWarga || (!canManageGeneral && !isAssigned && !isPublicFinan
 }
 
 function parseStatus(income) {
+  const explicit = String(income?.status || '').trim().toLowerCase();
+  if (['pending_qris', 'pending_verification', 'verified', 'rejected', 'cancelled', 'expired', 'failed'].includes(explicit)) {
+    return explicit;
+  }
   const desc = String(income?.description || '');
-  if (desc.includes('[STATUS:rejected]') || income?.status === 'rejected') return 'rejected';
-  if (desc.includes('[STATUS:pending_verification]') || income?.status === 'pending_verification') return 'pending_verification';
+  if (desc.includes('[STATUS:rejected]')) return 'rejected';
+  if (desc.includes('[STATUS:pending_verification]')) return 'pending_verification';
   return 'verified';
 }
 
+const isEventTreasurer = myAssignments.some(a => a.assignment_role === 'event_treasurer');
+const canVerifyIncomes = canManageGeneral || isEventTreasurer;
+const canSelfPay = eventStatus === 'active' && (canManageGeneral || isAssigned || isPublicFinance);
+
 const incomesRaw = dedupeById($items('Fetch Incomes', 0, 0).map(i => i.json || {})).filter(i => !i.deleted_at);
-const incomes = incomesRaw.map(i => {
-  const st = parseStatus(i);
-  const matchReason = String(i.description || '').match(/\\[REASON:([^\\]]+)\\]/);
-  return { ...i, status: st, rejection_reason: i.rejection_reason || (matchReason ? matchReason[1] : null) };
-});
+const incomes = incomesRaw
+  .map(i => {
+    const st = parseStatus(i);
+    const matchReason = String(i.description || '').match(/\\[REASON:([^\\]]+)\\]/);
+    return { ...i, status: st, rejection_reason: i.rejection_reason || (matchReason ? matchReason[1] : null) };
+  })
+  .filter(i => {
+    const isOwn = i.recorded_by && String(i.recorded_by) === String(actor.id);
+    if (['pending_qris', 'cancelled', 'expired', 'failed'].includes(i.status)) {
+      return isOwn || canVerifyIncomes;
+    }
+    if (i.status === 'rejected') {
+      return isOwn || canVerifyIncomes || isAssigned;
+    }
+    return true;
+  });
 const expenses = dedupeById($items('Fetch Expenses', 0, 0).map(i => i.json || {})).filter(e => !e.deleted_at);
 const units = $items('Fetch Units', 0, 0).map(i => i.json || {}).filter(u => u.id && u.id !== 5 && u.block !== 'Z_DEMO' && !String(u.unit_number || '').includes('DEMO_HIDDEN'));
 const profiles = $items('Fetch Approved Profiles', 0, 0).map(i => i.json || {}).filter(p => p.id);
@@ -467,7 +486,7 @@ const lastPaidByUnit = new Map();
 let totalOtherIncome = 0;
 
 for (const inc of incomes) {
-  if (inc.status === 'rejected') continue;
+  if (!['verified', 'pending_verification'].includes(inc.status)) continue;
   const uid = resolveUnitId(inc);
   const amt = Number(inc.amount || 0);
   if (inc.status === 'pending_verification') {
@@ -612,6 +631,8 @@ const response = {
       },
       committee,
       can_download_all_receipts: canDownloadAllReceipts,
+      can_verify_incomes: canVerifyIncomes,
+      can_self_pay: canSelfPay,
       accessible_unit_ids: accessibleUnitIds,
       unitTargets: targetRows,
       houseSummary: {

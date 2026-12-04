@@ -152,15 +152,110 @@ const normalizeRequest = node({
       jsCode: `const webhook = $items('POST /portal-v1/payments/cancel', 0, 0)?.[0]?.json ?? {};
 const auth = $items('Authorize Actor', 0, 0)?.[0]?.json ?? {};
 const paymentId = String(webhook.body?.payment_id || '').trim();
+const incomeId = String(webhook.body?.income_id || '').trim();
+const parentOrderId = String(webhook.body?.parent_order_id || webhook.body?.qris_order_id || '').trim();
 const now = new Date().toISOString();
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+if (incomeId || parentOrderId) {
+  if (incomeId && !uuid.test(incomeId)) {
+    return [{ json: { requestValid: false, statusCode: 400, response: { ok: false, data: null, error: { code: 'INVALID_INCOME_ID', message: 'income_id wajib berupa UUID valid.', details: {} }, meta: { request_id: auth.request_id, timestamp: now } } } }];
+  }
+  return [{ json: { requestValid: true, isEventCancel: true, income_id: incomeId || null, parent_order_id: parentOrderId || null, request_id: auth.request_id, actor: auth.actor } }];
+}
 if (!uuid.test(paymentId)) return [{ json: { requestValid: false, statusCode: 400, response: { ok: false, data: null, error: { code: 'INVALID_PAYMENT_ID', message: 'payment_id wajib berupa UUID valid.', details: {} }, meta: { request_id: auth.request_id, timestamp: now } } } }];
-return [{ json: { requestValid: true, payment_id: paymentId, request_id: auth.request_id, actor: auth.actor } }];`,
+return [{ json: { requestValid: true, isEventCancel: false, payment_id: paymentId, request_id: auth.request_id, actor: auth.actor } }];`,
     },
   },
 });
 
 const requestValid = ifElse({ version: 2.3, config: { name: 'Request Valid?', position: [2600, 20], parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 }, conditions: [{ leftValue: expr('{{ $json.requestValid }}'), operator: { type: 'boolean', operation: 'true' }, rightValue: true }], combinator: 'and' } } } });
+
+const isEventCancelBranch = ifElse({ version: 2.3, config: { name: 'Is Event Income Cancel?', position: [2720, 20], parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 }, conditions: [{ leftValue: expr('{{ $json.isEventCancel }}'), operator: { type: 'boolean', operation: 'true' }, rightValue: true }], combinator: 'and' } } } });
+
+const fetchEventIncome = node({
+  type: 'n8n-nodes-base.supabase', version: 1,
+  config: {
+    name: 'Fetch Event Income', position: [2960, 140], alwaysOutputData: true,
+    parameters: {
+      resource: 'row', operation: 'getAll', tableId: 'non_ipl_incomes', returnAll: false, limit: 1,
+      filterType: 'manual', matchType: 'allFilters',
+      filters: { conditions: [{ keyName: expr("{{ $json.income_id ? 'id' : 'qris_order_id' }}"), condition: 'eq', keyValue: expr('{{ $json.income_id || $json.parent_order_id }}') }] },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const validateEventCancellation = node({
+  type: 'n8n-nodes-base.code', version: 2,
+  config: {
+    name: 'Validate Event Cancellation', position: [3220, 140],
+    parameters: {
+      mode: 'runOnceForAllItems', language: 'javaScript',
+      jsCode: `const income = $input.first()?.json ?? {};
+const request = $items('Normalize Cancel Request', 0, 0)?.[0]?.json ?? {};
+const actor = request.actor ?? {};
+const now = new Date().toISOString();
+const failure = (statusCode, code, message, details = {}) => ({ cancellationAllowed: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: request.request_id, timestamp: now } } });
+if (!income.id || income.deleted_at) return [{ json: failure(404, 'INCOME_NOT_FOUND', 'Transaksi pemasukan event tidak ditemukan.') }];
+if (!['pending_qris', 'pending_verification', 'rejected'].includes(income.status)) return [{ json: failure(409, 'INVALID_STATUS', 'Hanya transaksi pending QRIS, menunggu verifikasi, atau ditolak yang dapat dibatalkan.', { current_status: income.status }) }];
+const isGlobalStaff = ['bendahara', 'admin'].includes(actor.role);
+const isOwner = income.recorded_by && String(income.recorded_by) === String(actor.id);
+if (!isGlobalStaff && !isOwner) return [{ json: failure(403, 'FORBIDDEN_INCOME', 'Anda tidak berhak membatalkan transaksi ini.') }];
+return [{ json: { cancellationAllowed: true, income, actor, request_id: request.request_id } }];`,
+    },
+  },
+});
+
+const eventCancelAllowed = ifElse({ version: 2.3, config: { name: 'Event Cancellation Allowed?', position: [3480, 140], parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 }, conditions: [{ leftValue: expr('{{ $json.cancellationAllowed }}'), operator: { type: 'boolean', operation: 'true' }, rightValue: true }], combinator: 'and' } } } });
+
+const cancelEventIncome = node({
+  type: 'n8n-nodes-base.supabase', version: 1,
+  config: {
+    name: 'Cancel Event Income', position: [3740, 140],
+    parameters: {
+      resource: 'row', operation: 'update', tableId: 'non_ipl_incomes', filterType: 'manual', matchType: 'allFilters',
+      filters: { conditions: [{ keyName: 'id', condition: 'eq', keyValue: expr('{{ $json.income.id }}') }] },
+      dataToSend: 'defineBelow', fieldsUi: { fieldValues: [{ fieldId: 'status', fieldValue: 'cancelled' }] },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const buildEventAudit = node({
+  type: 'n8n-nodes-base.code', version: 2,
+  config: {
+    name: 'Build Event Cancel Audit', position: [4000, 140],
+    parameters: {
+      mode: 'runOnceForAllItems', language: 'javaScript',
+      jsCode: `const data = $items('Validate Event Cancellation', 0, 0)?.[0]?.json ?? {};
+return [{ json: { audit: { actor_id: data.actor?.id ?? null, actor_email: data.actor?.email ?? null, action: 'income.cancel', entity_type: 'non_ipl_incomes', entity_id: data.income?.id ?? null, metadata: { request_id: data.request_id, previous_status: data.income?.status, event_id: data.income?.event_id, qris_order_id: data.income?.qris_order_id ?? null } }, request_id: data.request_id, income_id: data.income?.id } }];`,
+    },
+  },
+});
+
+const insertEventAudit = node({
+  type: 'n8n-nodes-base.supabase', version: 1,
+  config: {
+    name: 'Insert Event Cancel Audit Log', position: [4260, 140],
+    parameters: { resource: 'row', operation: 'create', tableId: 'audit_logs', dataToSend: 'defineBelow', fieldsUi: { fieldValues: [
+      { fieldId: 'actor_id', fieldValue: expr('{{ $json.audit.actor_id }}') },
+      { fieldId: 'actor_email', fieldValue: expr('{{ $json.audit.actor_email }}') },
+      { fieldId: 'action', fieldValue: expr('{{ $json.audit.action }}') },
+      { fieldId: 'entity_type', fieldValue: expr('{{ $json.audit.entity_type }}') },
+      { fieldId: 'entity_id', fieldValue: expr('{{ $json.audit.entity_id }}') },
+      { fieldId: 'metadata', fieldValue: expr('{{ JSON.stringify($json.audit.metadata) }}') },
+    ] } },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const buildEventSuccess = node({
+  type: 'n8n-nodes-base.code', version: 2,
+  config: {
+    name: 'Build Event Cancel Response', position: [4520, 140],
+    parameters: { mode: 'runOnceForAllItems', language: 'javaScript', jsCode: `const data = $items('Validate Event Cancellation', 0, 0)?.[0]?.json ?? {}; return [{ json: { response: { ok: true, data: { income_id: data.income?.id, status: 'cancelled' }, error: null, meta: { request_id: data.request_id, timestamp: new Date().toISOString() } } } }];` },
+  },
+});
 
 const fetchPayment = node({
   type: 'n8n-nodes-base.supabase', version: 1,
@@ -313,17 +408,23 @@ export default workflow('pv-api-payments-cancel', 'PV API - Payments Cancel')
           .to(actorAuthorized
             .onTrue(normalizeRequest
               .to(requestValid
-                .onTrue(fetchPayment
-                  .to(fetchBill)
-                  .to(validateCancellation)
-                  .to(cancellationAllowed
-                    .onTrue(pendingPayment
-                      .onTrue(cancelPending.to(validateMutation
-                        .to(mutationValid
-                          .onTrue(buildAudit.to(insertAudit).to(buildSuccess).to(respondSuccess))
-                          .onFalse(respondError))))
-                      .onFalse(cancelRejected.to(validateMutation)))
-                    .onFalse(respondError)))
+                .onTrue(isEventCancelBranch
+                  .onTrue(fetchEventIncome
+                    .to(validateEventCancellation)
+                    .to(eventCancelAllowed
+                      .onTrue(cancelEventIncome.to(buildEventAudit).to(insertEventAudit).to(buildEventSuccess).to(respondSuccess))
+                      .onFalse(respondError)))
+                  .onFalse(fetchPayment
+                    .to(fetchBill)
+                    .to(validateCancellation)
+                    .to(cancellationAllowed
+                      .onTrue(pendingPayment
+                        .onTrue(cancelPending.to(validateMutation
+                          .to(mutationValid
+                            .onTrue(buildAudit.to(insertAudit).to(buildSuccess).to(respondSuccess))
+                            .onFalse(respondError))))
+                        .onFalse(cancelRejected.to(validateMutation)))
+                      .onFalse(respondError))))
                 .onFalse(respondError)))
             .onFalse(respondError)))
         .onFalse(respondError)))

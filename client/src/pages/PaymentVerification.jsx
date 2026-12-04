@@ -7,8 +7,13 @@ import {
   fetchUnits,
   fetchResidents,
   fetchSettings,
+  fetchMyEventAccess,
+  fetchEvents,
+  fetchNonIplIncomes,
   approveManualPayment,
   rejectManualPayment,
+  approveNonIplIncome,
+  rejectNonIplIncome,
   updatePayment,
   IS_DEMO,
 } from '../services/dataService';
@@ -22,6 +27,7 @@ import {
   isPendingVerificationStatus,
   getQrisProviderLabel,
 } from '../services/dataHelpers';
+import { parseIncomeVerificationStatus, stripStatusTags } from '../services/eventFinanceHelpers';
 import {
   getUnitById,
   getProfileById,
@@ -44,13 +50,20 @@ const TABS = [
 ];
 
 function isImageReceipt(payment) {
-  const mimeType = String(payment?.proof_file_mime_type || '').toLowerCase();
-  const fileName = String(payment?.proof_file_name || payment?.receipt_file || '').toLowerCase();
-  return mimeType.startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?.*)?$/.test(fileName);
+  const mimeType = String(payment?.proof_file_mime_type || payment?.receipt_file_mime_type || '').toLowerCase();
+  const fileName = String(payment?.proof_file_name || payment?.receipt_file_name || payment?.receipt_file || '').toLowerCase();
+  const url = String(payment?.proof_file_url || payment?.receipt_file_url || '').toLowerCase();
+  return (
+    mimeType.startsWith('image/') ||
+    /\.(png|jpe?g|webp|gif)(\?.*)?$/.test(fileName) ||
+    url.startsWith('blob:') ||
+    url.startsWith('data:image/') ||
+    /drive\.google\.com\/|images\.unsplash\.com/i.test(url)
+  );
 }
 
 function getReceiptPreviewUrl(payment) {
-  const sourceUrl = payment?.proof_file_url;
+  const sourceUrl = payment?.proof_file_url || payment?.receipt_file_url;
   if (!sourceUrl) return null;
 
   const driveMatch = String(sourceUrl).match(/drive\.google\.com\/file\/d\/([^/]+)/i);
@@ -171,7 +184,9 @@ export default function PaymentVerification() {
     matrixCacheRef.current = null;
     setReloadSignal((sig) => sig + 1);
   };
+  const isGlobalVerifier = isBendaharaOrAbove(role);
   const [activeTab, setActiveTab] = useState('pending');
+  const [typeFilter, setTypeFilter] = useState('all'); // all | ipl | event
   const [selectedPayment, setSelectedPayment] = useState(null);
   const [modalMode, setModalMode] = useState(null); // 'detail' | 'reject' | 'edit'
   const [rejectReason, setRejectReason] = useState('');
@@ -186,6 +201,9 @@ export default function PaymentVerification() {
   const [receiptPreviewError, setReceiptPreviewError] = useState(false);
 
   const [payments, setPayments] = useState([]);
+  const [eventIncomes, setEventIncomes] = useState([]);
+  const [eventsList, setEventsList] = useState([]);
+  const [eventAccess, setEventAccess] = useState(null);
   const [units, setUnits] = useState([]);
   const [residents, setResidents] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -194,6 +212,16 @@ export default function PaymentVerification() {
 
   // Cache matrix annual data to avoid re-fetching heavy matrix on subsequent updates
   const matrixCacheRef = useRef(null);
+
+  const treasurerEventIds = useMemo(() => {
+    return new Set(
+      (eventAccess?.events || [])
+        .filter((item) => item && (item.assignment_role === 'event_treasurer' || item.can_manage_finance))
+        .map((item) => item.event_id)
+    );
+  }, [eventAccess?.events]);
+
+  const hasVerificationAccess = isGlobalVerifier || treasurerEventIds.size > 0;
 
   const sortedUnits = useMemo(() => {
     return [...units].sort((a, b) => {
@@ -208,41 +236,95 @@ export default function PaymentVerification() {
     const loadData = async () => {
       try {
         setIsLoading(true);
+        const accessRes = await fetchMyEventAccess(session?.access_token, {
+          role,
+          profileId: profile?.id,
+        }).catch(() => ({ events: [] }));
+
+        const localTreasurerIds = new Set(
+          (accessRes?.events || [])
+            .filter((item) => item && (item.assignment_role === 'event_treasurer' || item.can_manage_finance))
+            .map((item) => item.event_id)
+        );
+        const canAccessEventQueue = isGlobalVerifier || localTreasurerIds.size > 0;
+
+        if (!canAccessEventQueue) {
+          if (active) {
+            setEventAccess(accessRes);
+            setPayments([]);
+            setEventIncomes([]);
+          }
+          return;
+        }
+
         if (IS_DEMO) {
-          // Demo mode uses mock data directly
-          const mockPay = getPendingPayments(); // Just to load mockData module
-          setPayments(mockPayments);
-          setUnits([]);
-          setResidents([]);
-          setQrisEnabled(mockSettings.qris_enabled ?? true);
-          setQrisProvider(String(mockSettings.qris_provider || 'midtrans').toLowerCase());
-        } else {
-          // Prod mode fetches from API & Supabase; caches annual matrix to prevent over-fetching
-          const [payData, unitData, resData, matrixData, settingsData] = await Promise.all([
-            fetchPayments(session?.access_token).catch((err) => {
-              console.error('fetchPayments error:', err);
-              return [];
-            }),
-            fetchUnits(session?.access_token).catch((err) => {
-              console.error('fetchUnits error:', err);
-              return [];
-            }),
-            fetchResidents(session?.access_token).catch((err) => {
-              console.error('fetchResidents error:', err);
-              return [];
-            }),
-            matrixCacheRef.current
-              ? Promise.resolve(matrixCacheRef.current)
-              : fetchBillMatrix(session?.access_token, currentBillingYear())
-                  .then((res) => {
-                    matrixCacheRef.current = res;
-                    return res;
-                  })
-                  .catch(() => []),
-            fetchSettings(session?.access_token).catch(() => null),
+          if (isGlobalVerifier) {
+            getPendingPayments(); // Keep mockData module loaded
+          }
+          const [evList, incList] = await Promise.all([
+            fetchEvents(null, { role, profileId: profile?.id }).catch(() => []),
+            fetchNonIplIncomes(null, isGlobalVerifier ? {} : { scope: 'event' }).catch(() => []),
           ]);
           if (active) {
-            setPayments(mergePaymentSources(payData, matrixData));
+            setEventAccess(accessRes);
+            setPayments(isGlobalVerifier ? mockPayments : []);
+            setEventsList(Array.isArray(evList) ? evList : []);
+            setEventIncomes(
+              (incList || []).filter((inc) => {
+                if (isGlobalVerifier) return true;
+                return inc.scope === 'event' && localTreasurerIds.has(inc.event_id);
+              })
+            );
+            setUnits([]);
+            setResidents([]);
+            setQrisEnabled(mockSettings.qris_enabled ?? true);
+            setQrisProvider(String(mockSettings.qris_provider || 'midtrans').toLowerCase());
+          }
+        } else {
+          // Prod mode: fetch IPL only for Bendahara/Admin; fetch Event incomes for Bendahara/Admin/Event Treasurer
+          const [payData, unitData, resData, matrixData, settingsData, evList, incList] = await Promise.all([
+            isGlobalVerifier
+              ? fetchPayments(session?.access_token).catch((err) => {
+                  console.error('fetchPayments error:', err);
+                  return [];
+                })
+              : Promise.resolve([]),
+            isGlobalVerifier
+              ? fetchUnits(session?.access_token).catch((err) => {
+                  console.error('fetchUnits error:', err);
+                  return [];
+                })
+              : Promise.resolve([]),
+            isGlobalVerifier
+              ? fetchResidents(session?.access_token).catch((err) => {
+                  console.error('fetchResidents error:', err);
+                  return [];
+                })
+              : Promise.resolve([]),
+            isGlobalVerifier
+              ? (matrixCacheRef.current
+                  ? Promise.resolve(matrixCacheRef.current)
+                  : fetchBillMatrix(session?.access_token, currentBillingYear())
+                      .then((res) => {
+                        matrixCacheRef.current = res;
+                        return res;
+                      })
+                      .catch(() => []))
+              : Promise.resolve([]),
+            isGlobalVerifier ? fetchSettings(session?.access_token).catch(() => null) : Promise.resolve(null),
+            fetchEvents(session?.access_token, { role, profileId: profile?.id }).catch(() => []),
+            fetchNonIplIncomes(session?.access_token, isGlobalVerifier ? {} : { scope: 'event' }).catch(() => []),
+          ]);
+          if (active) {
+            setEventAccess(accessRes);
+            setPayments(isGlobalVerifier ? mergePaymentSources(payData, matrixData) : []);
+            setEventsList(Array.isArray(evList) ? evList : []);
+            setEventIncomes(
+              (incList || []).filter((inc) => {
+                if (isGlobalVerifier) return true;
+                return inc.scope === 'event' && localTreasurerIds.has(inc.event_id);
+              })
+            );
             setUnits(unitData);
             setResidents(resData);
             if (settingsData) {
@@ -259,7 +341,7 @@ export default function PaymentVerification() {
     };
     loadData();
     return () => { active = false; };
-  }, [reloadSignal, session?.access_token]);
+  }, [reloadSignal, session?.access_token, role, profile?.id, isGlobalVerifier]);
 
   useEffect(() => {
     setReceiptPreviewError(false);
@@ -275,23 +357,77 @@ export default function PaymentVerification() {
     return residents.find(r => r.id === residentId) || getProfileById(residentId);
   };
 
-  const pendingPayments = useMemo(
-    () => payments.filter((p) => isPendingVerificationStatus(p.status)),
+  const eventNameById = useMemo(() => {
+    const map = new Map();
+    (eventsList || []).forEach((ev) => {
+      if (ev?.id) map.set(ev.id, ev.title || ev.name || 'Event Kegiatan');
+    });
+    return map;
+  }, [eventsList]);
+
+  const normalizedIplItems = useMemo(
+    () => (payments || []).map((p) => ({ ...p, _kind: 'ipl' })),
     [payments]
+  );
+
+  const normalizedEventItems = useMemo(() => {
+    return (eventIncomes || [])
+      .filter((inc) => !inc.deleted_at)
+      .map((inc) => {
+        const incStatus = parseIncomeVerificationStatus(inc);
+        return {
+          ...inc,
+          _kind: 'event',
+          status: incStatus,
+          method: inc.payment_method,
+          paid_at: inc.paid_at || inc.income_date,
+          proof_file_url: inc.receipt_file_url,
+          proof_file_name: inc.receipt_file_name,
+          proof_file_mime_type: inc.receipt_file_mime_type,
+          _eventTitle:
+            inc.scope === 'event'
+              ? eventNameById.get(inc.event_id) || 'Event Kegiatan'
+              : 'Kas Umum Non-IPL',
+          _cleanDesc: stripStatusTags(inc.description),
+        };
+      })
+      .filter((inc) => ['pending_verification', 'verified', 'rejected'].includes(inc.status));
+  }, [eventIncomes, eventNameById]);
+
+  const effectiveTypeFilter = isGlobalVerifier ? typeFilter : 'event';
+
+  const combinedItems = useMemo(() => {
+    if (effectiveTypeFilter === 'ipl') return normalizedIplItems;
+    if (effectiveTypeFilter === 'event') return normalizedEventItems;
+    return [...normalizedIplItems, ...normalizedEventItems];
+  }, [effectiveTypeFilter, normalizedIplItems, normalizedEventItems]);
+
+  const pendingIplCount = useMemo(
+    () => normalizedIplItems.filter((p) => isPendingVerificationStatus(p.status)).length,
+    [normalizedIplItems]
+  );
+  const pendingEventCount = useMemo(
+    () => normalizedEventItems.filter((p) => p.status === 'pending_verification').length,
+    [normalizedEventItems]
+  );
+
+  const pendingPayments = useMemo(
+    () => combinedItems.filter((p) => isPendingVerificationStatus(p.status)),
+    [combinedItems]
   );
 
   const verifiedPayments = useMemo(
-    () => payments.filter((p) => p.status === 'verified'),
-    [payments]
+    () => combinedItems.filter((p) => p.status === 'verified'),
+    [combinedItems]
   );
 
   const rejectedPayments = useMemo(
-    () => payments.filter((p) => p.status === 'rejected'),
-    [payments]
+    () => combinedItems.filter((p) => p.status === 'rejected'),
+    [combinedItems]
   );
 
-  // Guard: Bendahara+ only
-  if (!isBendaharaOrAbove(role)) {
+  // Guard: Bendahara+ OR active Event Treasurer only (wait until loading completes)
+  if (!isLoading && !hasVerificationAccess) {
     return <Navigate to="/" replace />;
   }
 
@@ -304,19 +440,57 @@ export default function PaymentVerification() {
 
   // Optimistic UI update: instantly update payment status (<100ms) without full loading spinner
   const handleVerify = async (payment) => {
-    if (!canWrite) {
-      toast.error('Akun read-only tidak dapat memverifikasi pembayaran.');
+    const canVerifyThis =
+      payment?._kind === 'event'
+        ? (isGlobalVerifier && canWrite) || (treasurerEventIds.has(payment.event_id) && !isReadOnly)
+        : canWrite;
+    if (!canVerifyThis) {
+      toast.error('Akun Anda tidak memiliki izin untuk memverifikasi pembayaran ini.');
       return;
     }
     if (!payment || activeActionId) return;
+
+    const verifiedBy = profile?.full_name || 'Bendahara';
+    const verifiedAt = new Date().toISOString();
+
+    if (payment._kind === 'event') {
+      const previousIncomes = eventIncomes;
+      const previousSelected = selectedPayment;
+      const previousMode = modalMode;
+
+      setEventIncomes((prev) =>
+        prev.map((inc) =>
+          inc.id === payment.id
+            ? { ...inc, status: 'verified', verified_by: verifiedBy, verified_at: verifiedAt }
+            : inc
+        )
+      );
+      if (modalMode === 'detail' && selectedPayment?.id === payment.id) {
+        setSelectedPayment(null);
+        setModalMode(null);
+      }
+      setActiveActionId(payment.id);
+      try {
+        await approveNonIplIncome(session?.access_token, {
+          income_id: payment.id,
+          verifiedBy,
+        });
+        toast.success('Pembayaran event berhasil diverifikasi.');
+      } catch (err) {
+        setEventIncomes(previousIncomes);
+        setSelectedPayment(previousSelected);
+        setModalMode(previousMode);
+        toast.error(err.message || 'Gagal memverifikasi pembayaran event.');
+      } finally {
+        setActiveActionId(null);
+      }
+      return;
+    }
 
     // Snapshot state for graceful rollback if API fails
     const previousPayments = payments;
     const previousSelectedPayment = selectedPayment;
     const previousModalMode = modalMode;
-
-    const verifiedBy = profile?.full_name || 'Bendahara';
-    const verifiedAt = new Date().toISOString();
 
     // 1. Optimistic UI update (<100ms): immediately update local state
     setPayments((prev) =>
@@ -384,8 +558,12 @@ export default function PaymentVerification() {
   };
 
   const openRejectModal = (payment) => {
-    if (!canWrite) {
-      toast.error('Akun read-only tidak dapat menolak pembayaran.');
+    const canRejectThis =
+      payment?._kind === 'event'
+        ? (isGlobalVerifier && canWrite) || (treasurerEventIds.has(payment.event_id) && !isReadOnly)
+        : canWrite;
+    if (!canRejectThis) {
+      toast.error('Akun Anda tidak dapat menolak pembayaran ini.');
       return;
     }
     setSelectedPayment(payment);
@@ -395,7 +573,12 @@ export default function PaymentVerification() {
 
   // Optimistic reject with graceful rollback
   const handleReject = async () => {
-    if (!canWrite || !selectedPayment || activeActionId) return;
+    if (!selectedPayment || activeActionId) return;
+    const canRejectThis =
+      selectedPayment._kind === 'event'
+        ? (isGlobalVerifier && canWrite) || (treasurerEventIds.has(selectedPayment.event_id) && !isReadOnly)
+        : canWrite;
+    if (!canRejectThis) return;
     if (!rejectReason.trim()) {
       toast.error('Silakan isi alasan penolakan.');
       return;
@@ -403,6 +586,42 @@ export default function PaymentVerification() {
 
     const paymentToReject = selectedPayment;
     const reason = rejectReason.trim();
+    const rejectedBy = profile?.full_name || 'Bendahara';
+
+    if (paymentToReject._kind === 'event') {
+      const previousIncomes = eventIncomes;
+      const previousSelected = selectedPayment;
+      const previousMode = modalMode;
+
+      setEventIncomes((prev) =>
+        prev.map((inc) =>
+          inc.id === paymentToReject.id
+            ? { ...inc, status: 'rejected', rejection_reason: reason, verified_by: rejectedBy }
+            : inc
+        )
+      );
+      setSelectedPayment(null);
+      setModalMode(null);
+      setRejectReason('');
+      setActiveActionId(paymentToReject.id);
+      try {
+        await rejectNonIplIncome(session?.access_token, {
+          income_id: paymentToReject.id,
+          reason,
+          rejectedBy,
+        });
+        toast.warning('Pembayaran event ditolak.');
+      } catch (err) {
+        setEventIncomes(previousIncomes);
+        setSelectedPayment(previousSelected);
+        setModalMode(previousMode);
+        toast.error(err.message || 'Gagal menolak pembayaran event.');
+      } finally {
+        setActiveActionId(null);
+      }
+      return;
+    }
+
     const previousPayments = payments;
     const previousSelectedPayment = selectedPayment;
     const previousModalMode = modalMode;
@@ -415,7 +634,7 @@ export default function PaymentVerification() {
               ...p,
               status: 'rejected',
               rejection_reason: reason,
-              rejected_by: profile?.full_name || 'Bendahara',
+              rejected_by: rejectedBy,
             }
           : p
       )
@@ -428,7 +647,7 @@ export default function PaymentVerification() {
     try {
       if (IS_DEMO) {
         rejectPayment(paymentToReject.id, {
-          rejectedBy: profile?.full_name,
+          rejectedBy,
           reason,
         });
       } else {
@@ -533,6 +752,14 @@ export default function PaymentVerification() {
     ? selectedPayment._unit || getUnit(selectedPayment.unit_id || selectedPayment._bill?.unit_id)
     : null;
 
+  const canVerifyItem = (payment) => {
+    if (!payment || isReadOnly || role === 'admin_viewer') return false;
+    if (payment._kind === 'event') {
+      return isGlobalVerifier || treasurerEventIds.has(payment.event_id);
+    }
+    return isGlobalVerifier && canWrite;
+  };
+
   return (
     <div className="mx-auto max-w-4xl space-y-4 sm:space-y-6">
       {/* Header */}
@@ -542,7 +769,9 @@ export default function PaymentVerification() {
             <AiOutlineCheck className="shrink-0 text-gold-600" /> Verifikasi Pembayaran
           </h1>
           <p className="mt-1 text-sm leading-5 text-forest-500">
-            Verifikasi bukti transfer pembayaran IPL dari warga
+            {isGlobalVerifier
+              ? 'Verifikasi bukti transfer pembayaran IPL dan Event dari warga'
+              : 'Verifikasi bukti transfer pembayaran Event yang Anda pegang'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -564,6 +793,41 @@ export default function PaymentVerification() {
           </button>
         </div>
       </div>
+
+      {/* Type Filter (IPL vs Event) for Bendahara / Admin */}
+      {isGlobalVerifier ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { key: 'all', label: 'Semua', count: pendingIplCount + pendingEventCount },
+            { key: 'ipl', label: 'Tagihan IPL', count: pendingIplCount },
+            { key: 'event', label: 'Event / Non-IPL', count: pendingEventCount },
+          ].map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => setTypeFilter(opt.key)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold border transition-colors ${
+                typeFilter === opt.key
+                  ? 'bg-forest-800 text-gold-400 border-forest-800 shadow-xs'
+                  : 'bg-white text-forest-700 border-forest-200 hover:bg-forest-50'
+              }`}
+            >
+              <span>{opt.label}</span>
+              {opt.count > 0 && (
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                  typeFilter === opt.key ? 'bg-gold-500 text-forest-950' : 'bg-orange-100 text-orange-800'
+                }`}>
+                  {opt.count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="rounded-lg bg-forest-50 border border-forest-200 px-3.5 py-2 text-xs text-forest-700">
+          Menampilkan antrean verifikasi bukti transfer khusus untuk <strong>Event</strong> tempat Anda ditugaskan sebagai Bendahara Event.
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="grid grid-cols-3 gap-1 rounded-lg bg-forest-100 p-1">
@@ -623,9 +887,17 @@ export default function PaymentVerification() {
       ) : (
         <div className="space-y-3">
           {currentList.map((payment) => {
+            const isEvent = payment._kind === 'event';
             const unit = getUnit(payment.unit_id || payment._bill?.unit_id);
             const resident = payment._profile || getResident(payment.resident_id);
             const period = payment.period || payment._bill?.period || getBillPeriod(payment);
+            const itemCanVerify = canVerifyItem(payment);
+            const displayTitle = isEvent
+              ? payment.source_name || resident?.full_name || 'Pembayar Event'
+              : resident?.full_name || 'Tidak diketahui';
+            const displaySub = isEvent
+              ? `${payment._eventTitle}${payment.category ? ` · ${payment.category}` : ''}`
+              : `${unit ? `Blok ${unit.block}/${unit.unit_number}` : '-'} · ${formatPeriod(period)}`;
             const StatusIcon = payment.status === 'pending_verification'
               ? AiOutlineClockCircle
               : payment.status === 'verified'
@@ -633,7 +905,7 @@ export default function PaymentVerification() {
                 : AiOutlineClose;
 
             return (
-              <div key={payment.id} className="pv-card p-4">
+              <div key={`${payment._kind || 'ipl'}-${payment.id}`} className="pv-card p-4">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                   <div className="flex min-w-0 items-start gap-3">
                     <div className={`h-10 w-10 rounded-full flex items-center justify-center font-bold text-base flex-shrink-0 ${
@@ -646,15 +918,30 @@ export default function PaymentVerification() {
                       <StatusIcon aria-hidden="true" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h3 className="break-words font-semibold text-forest-900">
-                        {resident?.full_name || 'Tidak diketahui'}
-                      </h3>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="break-words font-semibold text-forest-900">
+                          {displayTitle}
+                        </h3>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold border ${
+                          isEvent
+                            ? 'bg-purple-50 text-purple-700 border-purple-200'
+                            : 'bg-forest-50 text-forest-700 border-forest-200'
+                        }`}>
+                          {isEvent ? '🎪 Event' : '🏠 IPL'}
+                        </span>
+                      </div>
                       <p className="mt-0.5 text-xs leading-5 text-forest-500">
-                        {unit ? `Blok ${unit.block}/${unit.unit_number}` : '-'} · <strong>{formatPeriod(period)}</strong>
+                        {displaySub}
                       </p>
                       <p className="text-sm font-semibold text-forest-800">{formatRupiah(payment.amount)}</p>
                       <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-xs leading-5 text-forest-400 sm:flex sm:flex-wrap">
-                        <span>{payment.method === 'cash' ? '💵 Tunai' : '🏦 Transfer Bank'}</span>
+                        <span>
+                          {payment.method === 'cash'
+                            ? '💵 Tunai'
+                            : payment.method === 'qris'
+                            ? '📱 QRIS'
+                            : '🏦 Transfer Bank'}
+                        </span>
                         <span>📅 {formatDate(payment.paid_at)}</span>
                         {(payment.proof_file_url || payment.receipt_file) && (
                           <a
@@ -673,11 +960,16 @@ export default function PaymentVerification() {
                           </a>
                         )}
                       </div>
-                      {payment.metadata?.note && (
-                        <p className="mt-1 break-words text-xs leading-5 text-forest-400 italic">"{payment.metadata.note}"</p>
+                      {(payment.metadata?.note || payment._cleanDesc) && (
+                        <p className="mt-1 break-words text-xs leading-5 text-forest-400 italic">
+                          "{payment.metadata?.note || payment._cleanDesc}"
+                        </p>
                       )}
                       {payment.rejection_reason && (
                         <p className="text-xs text-red-500 mt-1">Alasan: {payment.rejection_reason}</p>
+                      )}
+                      {payment.status === 'verified' && payment.method === 'qris' && !payment.verified_by && (
+                        <p className="text-xs text-purple-600 mt-1">⚡ Terverifikasi otomatis oleh sistem (QRIS)</p>
                       )}
                       {payment.verified_by && (
                         <p className="text-xs text-emerald-600 mt-1">Diverifikasi oleh: {payment.verified_by}</p>
@@ -690,7 +982,7 @@ export default function PaymentVerification() {
                       <>
                         <button
                           onClick={() => handleVerify(payment)}
-                          disabled={Boolean(activeActionId) || !canWrite}
+                          disabled={Boolean(activeActionId) || !itemCanVerify}
                           className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
                         >
                           {activeActionId === payment.id ? (
@@ -706,7 +998,7 @@ export default function PaymentVerification() {
                         </button>
                         <button
                           onClick={() => openRejectModal(payment)}
-                          disabled={Boolean(activeActionId) || !canWrite}
+                          disabled={Boolean(activeActionId) || !itemCanVerify}
                           className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-600 transition-colors hover:bg-red-100 disabled:opacity-60"
                         >
                           <AiOutlineClose /> Tolak
@@ -732,27 +1024,52 @@ export default function PaymentVerification() {
       {modalMode === 'detail' && selectedPayment && (
         <div className="pv-dialog-backdrop">
           <div className="pv-dialog-panel">
-            <h2 className="text-lg font-bold text-forest-900 mb-4">Detail Pembayaran</h2>
+            <h2 className="text-lg font-bold text-forest-900 mb-4">
+              {selectedPayment._kind === 'event' ? 'Detail Pembayaran Event' : 'Detail Pembayaran'}
+            </h2>
 
             <div className="space-y-3 text-sm">
               <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
-                <span className="text-forest-500">Warga</span>
+                <span className="text-forest-500">
+                  {selectedPayment._kind === 'event' ? 'Pembayar / Sumber' : 'Warga'}
+                </span>
                 <span className="min-w-0 break-words text-right font-medium text-forest-900">
-                  {(selectedPayment._profile || getResident(selectedPayment.resident_id))?.full_name || '-'}
+                  {selectedPayment._kind === 'event'
+                    ? selectedPayment.source_name || '-'
+                    : (selectedPayment._profile || getResident(selectedPayment.resident_id))?.full_name || '-'}
                 </span>
               </div>
-              <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
-                <span className="text-forest-500">Nomor Unit</span>
-                <span className="min-w-0 break-words text-right font-medium text-forest-900">
-                  {selectedUnit ? `Blok ${selectedUnit.block}/${selectedUnit.unit_number}` : '-'}
-                </span>
-              </div>
-              <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
-                <span className="text-forest-500">Periode</span>
-                <span className="min-w-0 break-words text-right font-medium text-forest-900">
-                  {formatPeriod(selectedPayment.period || selectedPayment._bill?.period || getBillPeriod(selectedPayment))}
-                </span>
-              </div>
+              {selectedPayment._kind === 'event' ? (
+                <>
+                  <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                    <span className="text-forest-500">Event / Lingkup</span>
+                    <span className="min-w-0 break-words text-right font-medium text-forest-900">
+                      {selectedPayment._eventTitle}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                    <span className="text-forest-500">Kategori</span>
+                    <span className="min-w-0 break-words text-right font-medium text-forest-900">
+                      {selectedPayment.category || '-'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                    <span className="text-forest-500">Nomor Unit</span>
+                    <span className="min-w-0 break-words text-right font-medium text-forest-900">
+                      {selectedUnit ? `Blok ${selectedUnit.block}/${selectedUnit.unit_number}` : '-'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                    <span className="text-forest-500">Periode</span>
+                    <span className="min-w-0 break-words text-right font-medium text-forest-900">
+                      {formatPeriod(selectedPayment.period || selectedPayment._bill?.period || getBillPeriod(selectedPayment))}
+                    </span>
+                  </div>
+                </>
+              )}
               <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
                 <span className="text-forest-500">Jumlah</span>
                 <span className="min-w-0 break-words text-right font-bold text-forest-900">{formatRupiah(selectedPayment.amount)}</span>
@@ -828,15 +1145,15 @@ export default function PaymentVerification() {
                 </div>
               )}
 
-              {selectedPayment.metadata?.note && (
+              {(selectedPayment.metadata?.note || selectedPayment._cleanDesc) && (
                 <div className="mt-2 p-2 rounded bg-amber-50 border border-amber-100 text-xs text-amber-700">
-                  💬 Catatan: {selectedPayment.metadata.note}
+                  💬 Catatan: {selectedPayment.metadata?.note || selectedPayment._cleanDesc}
                 </div>
               )}
             </div>
 
             <div className="flex flex-col gap-2 mt-6">
-              {selectedPayment.status === 'verified' && IS_DEMO && (
+              {selectedPayment._kind !== 'event' && selectedPayment.status === 'verified' && IS_DEMO && (
                 <div className="grid grid-cols-1 gap-2 border-b border-forest-100 pb-2 sm:grid-cols-2">
                   <button
                     onClick={() => {
@@ -868,7 +1185,7 @@ export default function PaymentVerification() {
                 </div>
               )}
               <div className="flex flex-col gap-2 sm:flex-row">
-                {canWrite && (
+                {selectedPayment._kind !== 'event' && canWrite && (
                   <button
                     onClick={() => openEditModal(selectedPayment)}
                     disabled={Boolean(activeActionId)}
@@ -881,14 +1198,14 @@ export default function PaymentVerification() {
                   <>
                     <button
                       onClick={() => handleVerify(selectedPayment)}
-                      disabled={Boolean(activeActionId) || !canWrite}
+                      disabled={Boolean(activeActionId) || !canVerifyItem(selectedPayment)}
                       className="flex-1 pv-btn-primary py-2.5 rounded-lg text-sm"
                     >
                       {activeActionId === selectedPayment.id ? 'Memproses...' : '✅ Verifikasi'}
                     </button>
                     <button
                       onClick={() => { setModalMode('reject'); setRejectReason(''); }}
-                      disabled={Boolean(activeActionId)}
+                      disabled={Boolean(activeActionId) || !canVerifyItem(selectedPayment)}
                       className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-50 text-red-600 border border-red-200 py-2.5 text-sm font-medium hover:bg-red-100 transition-colors"
                     >
                       ❌ Tolak
@@ -1024,7 +1341,12 @@ export default function PaymentVerification() {
           <div className="pv-dialog-panel">
             <h2 className="text-lg font-bold text-red-700 mb-1">Tolak Pembayaran</h2>
             <p className="mb-4 break-words text-sm leading-5 text-forest-500">
-              Tolak bukti transfer dari <strong>{(selectedPayment._profile || getResident(selectedPayment.resident_id))?.full_name}</strong>.
+              Tolak bukti transfer dari{' '}
+              <strong>
+                {selectedPayment._kind === 'event'
+                  ? selectedPayment.source_name || 'Pembayar Event'
+                  : (selectedPayment._profile || getResident(selectedPayment.resident_id))?.full_name}
+              </strong>.
               Warga akan dapat mengirim ulang bukti baru atau membatalkan pembayaran.
             </p>
 
@@ -1042,7 +1364,7 @@ export default function PaymentVerification() {
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
               <button
                 onClick={handleReject}
-                disabled={Boolean(activeActionId) || !canWrite}
+                disabled={Boolean(activeActionId) || !canVerifyItem(selectedPayment)}
                 className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 text-white py-2.5 text-sm font-medium hover:bg-red-700 transition-colors disabled:opacity-60"
               >
                 {activeActionId === selectedPayment.id ? 'Memproses...' : '❌ Tolak Pembayaran'}

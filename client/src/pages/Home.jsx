@@ -22,6 +22,7 @@ import {
   isStaffRole,
   isBendaharaOrAbove,
   hasMinRole,
+  canViewPaymentVerification,
   roleLabel,
   OCCUPANCY_STATUS,
 } from '../services/dataHelpers';
@@ -44,7 +45,7 @@ export default function Home() {
     setIsLoading(true);
     try {
       const [data, accessData] = await Promise.all([
-        fetchDashboardData(session?.access_token, { role, period: currentPeriod }),
+        fetchDashboardData(session?.access_token, { role, period: currentPeriod, profileId: profile?.id }),
         fetchMyEventAccess(session?.access_token, { role, profileId: profile?.id }).catch(() => null),
       ]);
       setDashData(data);
@@ -118,8 +119,20 @@ export default function Home() {
               to: '/events',
               icon: AiOutlineCalendar,
               title: 'Keuangan Event',
-              desc: 'Pantau laporan keuangan berjalan event.',
+              desc: 'Bayar event mandiri & pantau laporan event.',
               bgClass: 'bg-teal-50 text-teal-600 border-teal-200/70 hover:bg-teal-100/70',
+            },
+          ]
+        : []),
+      ...(canViewPaymentVerification(role, eventAccess) && !isStaff
+        ? [
+            {
+              to: '/payment-verification',
+              icon: AiOutlineCheckCircle,
+              title: 'Verifikasi Event',
+              desc: 'Verifikasi bukti transfer pembayaran event.',
+              badge: pendingPayCount,
+              bgClass: 'bg-orange-50 text-orange-600 border-orange-200/70 hover:bg-orange-100/70',
             },
           ]
         : []),
@@ -471,7 +484,7 @@ export default function Home() {
                 <span className="text-2xl flex-shrink-0">🔍</span>
                 <div className="min-w-0">
                   <h4 className="text-xs sm:text-sm font-bold text-orange-950 truncate">Verifikasi Pembayaran</h4>
-                  <p className="text-[11px] text-orange-800 truncate">Ada {pendingPayCount} transfer IPL menunggu verifikasi.</p>
+                  <p className="text-[11px] text-orange-800 truncate">Ada {pendingPayCount} transfer IPL / Event menunggu verifikasi.</p>
                 </div>
               </div>
               <span className="text-[11px] font-bold bg-orange-600 text-white px-2.5 py-1.5 rounded-lg shadow-xs flex-shrink-0 ml-2">

@@ -141,15 +141,33 @@ export function buildNormalizedUnits(units = [], residents = []) {
   return normalized;
 }
 
+const KNOWN_INCOME_STATUSES = new Set([
+  'pending_qris',
+  'pending_verification',
+  'verified',
+  'rejected',
+  'cancelled',
+  'expired',
+  'failed',
+]);
+
 export function parseIncomeVerificationStatus(income) {
+  const explicit = String(income?.status || '').trim().toLowerCase();
+  if (KNOWN_INCOME_STATUSES.has(explicit)) {
+    return explicit;
+  }
   const desc = String(income?.description || '');
-  if (desc.includes('[STATUS:rejected]') || income?.status === 'rejected') {
+  if (desc.includes('[STATUS:rejected]')) {
     return 'rejected';
   }
-  if (desc.includes('[STATUS:pending_verification]') || income?.status === 'pending_verification') {
+  if (desc.includes('[STATUS:pending_verification]')) {
     return 'pending_verification';
   }
   return 'verified';
+}
+
+export function isEventIncomeCountedInFinance(income) {
+  return parseIncomeVerificationStatus(income) === 'verified';
 }
 
 export function stripStatusTags(description) {
@@ -247,7 +265,6 @@ export function buildEventHouseSummary({
   for (const inc of dedupeRecordsById(incomes)) {
     if (!inc || inc.deleted_at) continue;
     const status = parseIncomeVerificationStatus(inc);
-    if (status === 'rejected') continue;
 
     const uid = resolveIncomeUnitId(inc, normalizedUnits);
     const amt = Number(inc.amount || 0);
@@ -258,6 +275,8 @@ export function buildEventHouseSummary({
       }
       continue;
     }
+
+    if (status !== 'verified') continue;
 
     if (uid === null) {
       totalOtherIncome += amt;
@@ -401,7 +420,7 @@ export function buildHouseIncomeReceiptMap({
   for (const inc of dedupeRecordsById(incomes || [])) {
     if (!inc || inc.id == null || inc.deleted_at) continue;
     const status = parseIncomeVerificationStatus(inc);
-    if (status === 'rejected' || status === 'pending_verification') continue;
+    if (status !== 'verified') continue;
 
     const uid = resolveIncomeUnitId(inc, normalizedUnits);
     if (uid === null) continue;

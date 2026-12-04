@@ -32,6 +32,7 @@ import {
   fetchNonIplIncomes,
   fetchEvents,
 } from '../services/dataService';
+import { isEventIncomeCountedInFinance } from '../services/eventFinanceHelpers';
 import Modal from '../components/Modal';
 
 const PIE_COLORS = ['#1a3d2e', '#d4af37', '#e2c462'];
@@ -216,7 +217,8 @@ export default function Reports() {
         setReport(finData.report);
         setExpenses(finData.expenses);
         setCashPayments(finData.cashPayments);
-        setNonIplIncomes(Array.isArray(nonIplRes) && nonIplRes.length > 0 ? nonIplRes : (finData.nonIplIncomes || []));
+        const rawNonIpl = Array.isArray(nonIplRes) && nonIplRes.length > 0 ? nonIplRes : (finData.nonIplIncomes || []);
+        setNonIplIncomes(rawNonIpl.filter(isEventIncomeCountedInFinance));
         setEvents(Array.isArray(eventsRes) ? eventsRes : []);
 
         try {
@@ -247,7 +249,7 @@ export default function Reports() {
           fetchEvents(session?.access_token).catch(() => []),
         ]);
 
-        setNonIplIncomes(Array.isArray(nonIplYearlyRes) ? nonIplYearlyRes : []);
+        setNonIplIncomes((Array.isArray(nonIplYearlyRes) ? nonIplYearlyRes : []).filter(isEventIncomeCountedInFinance));
         setEvents(Array.isArray(eventsRes) ? eventsRes : []);
 
         // Aggregate 12 months data

@@ -192,14 +192,42 @@ const incomes = [
     payment_method: 'qris',
     reference_number: 'QR-HUT-02',
     description: 'Partisipasi lomba anak & konsumsi',
-    receipt_file_url: 'https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&q=80&w=800',
-    receipt_file_name: 'qris_hut_a02.jpg',
+    receipt_file_url: null,
+    receipt_file_name: null,
     status: 'verified',
-    verified_by: 'demo-admin',
+    verified_by: null,
     verified_at: '2026-08-12T10:00:00.000Z',
+    verification_note: 'Terverifikasi otomatis oleh sistem (QRIS DOKU)',
+    qris_order_id: 'EVT-QRIS-DEMO-02',
+    qris_provider: 'doku',
+    qris_fee_amount: 750,
+    qris_total_amount: 100750,
     rejection_reason: null,
     created_at: '2026-08-12T10:00:00.000Z',
     updated_at: '2026-08-12T10:00:00.000Z',
+    deleted_at: null,
+  },
+  {
+    id: 'demo-income-pending-1',
+    income_date: '2026-08-08',
+    scope: 'event',
+    event_id: 'demo-event-a',
+    unit_id: 3,
+    category: 'Iuran Event',
+    source_name: 'Ahmad Hidayat - A no 03',
+    amount: 150000,
+    payment_method: 'bank_transfer',
+    reference_number: 'TRF-EVT-A03',
+    description: 'Transfer iuran kerja bakti blok A no 03 (menunggu verifikasi)',
+    receipt_file_url: 'https://images.unsplash.com/photo-1554224154-26032ffc0d07?auto=format&fit=crop&q=80&w=800',
+    receipt_file_name: 'bukti_transfer_event_a03.jpg',
+    status: 'pending_verification',
+    recorded_by: 'p-4',
+    verified_by: null,
+    verified_at: null,
+    rejection_reason: null,
+    created_at: '2026-08-08T08:15:00.000Z',
+    updated_at: '2026-08-08T08:15:00.000Z',
     deleted_at: null,
   },
 ];
@@ -380,33 +408,202 @@ export function getDemoAccess({ role, profileId } = {}) {
   };
 }
 
-export function listDemoIncomes({ eventId, scope, status } = {}) {
+const TRANSIENT_INCOME_STATUSES = new Set(['pending_qris', 'cancelled', 'expired', 'failed']);
+
+export function isEventTreasurerInDemo(eventId, profileId) {
+  if (!eventId || !profileId) return false;
+  return members.some(
+    (member) =>
+      member.event_id === eventId &&
+      member.profile_id === profileId &&
+      member.assignment_role === 'event_treasurer' &&
+      !member.revoked_at
+  );
+}
+
+export function getDemoTreasurerEventIds(profileId) {
+  if (!profileId) return new Set();
+  return new Set(
+    members
+      .filter(
+        (member) =>
+          member.profile_id === profileId &&
+          member.assignment_role === 'event_treasurer' &&
+          !member.revoked_at
+      )
+      .map((member) => member.event_id)
+  );
+}
+
+export function getPendingDemoEventIncomes({ role, profileId } = {}) {
+  const isGlobalVerifier = role === 'admin' || role === 'bendahara' || role === 'admin_viewer';
+  const treasurerIds = getDemoTreasurerEventIds(profileId);
+  return incomes
+    .filter((income) => !income.deleted_at && income.status === 'pending_verification')
+    .filter((income) => {
+      if (isGlobalVerifier) return true;
+      return income.scope === 'event' && treasurerIds.has(income.event_id);
+    })
+    .map((income) => ({ ...income }));
+}
+
+export function listDemoIncomes({ eventId, scope, status, includeTransient = false } = {}) {
   return incomes
     .filter((income) => !income.deleted_at)
     .filter((income) => !scope || income.scope === scope)
     .filter((income) => !eventId || income.event_id === eventId)
-    .filter((income) => !status || income.status === status)
+    .filter((income) => {
+      if (status) return income.status === status;
+      if (!includeTransient && TRANSIENT_INCOME_STATUSES.has(income.status)) return false;
+      return true;
+    })
     .map((income) => ({ ...income }));
 }
 
 export function createDemoIncome(payload) {
-  const isWarga = payload.is_warga === true || payload.role === 'warga';
-  const defaultStatus = isWarga ? 'pending_verification' : (payload.status || 'verified');
+  const now = new Date().toISOString();
+  if (payload.payment_method === 'qris') {
+    throw new Error('Pembayaran QRIS harus diproses melalui checkout QRIS resmi agar terverifikasi otomatis oleh sistem.');
+  }
+
+  const isGlobalVerifier = payload.role === 'admin' || payload.role === 'bendahara';
+  const isEventTreasurer = Boolean(
+    payload.scope === 'event' &&
+    payload.event_id &&
+    (payload.assignment_role === 'event_treasurer' || isEventTreasurerInDemo(payload.event_id, payload.recorded_by))
+  );
+  const isDirectVerifier = isGlobalVerifier || isEventTreasurer;
+
+  if (!isDirectVerifier && payload.payment_method === 'cash') {
+    throw new Error('Hanya Bendahara Event, Bendahara Perumahan, atau Admin yang dapat mencatat pembayaran tunai.');
+  }
+
+  const resolvedStatus = isDirectVerifier ? 'verified' : 'pending_verification';
   const income = {
-    id: `demo-income-${Date.now()}`,
+    id: `demo-income-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     ...payload,
     unit_id: payload.unit_id != null && payload.unit_id !== '' ? Number(payload.unit_id) : null,
     amount: Number(payload.amount),
-    status: defaultStatus,
-    verified_by: defaultStatus === 'verified' ? (payload.recorded_by || 'demo-admin') : null,
-    verified_at: defaultStatus === 'verified' ? new Date().toISOString() : null,
+    status: resolvedStatus,
+    verified_by: resolvedStatus === 'verified' ? (payload.recorded_by || payload.role || 'demo-admin') : null,
+    verified_at: resolvedStatus === 'verified' ? now : null,
+    paid_at: resolvedStatus === 'verified' ? now : null,
+    verification_note: resolvedStatus === 'verified' ? 'Auto-verified oleh Bendahara/Admin/Bendahara Event' : null,
     rejection_reason: null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    created_at: now,
+    updated_at: now,
     deleted_at: null,
   };
   incomes.unshift(income);
   return { ...income };
+}
+
+export function createDemoEventQrisOrder(payload = {}) {
+  const now = new Date().toISOString();
+  const base = Number(payload.base_amount ?? payload.amount ?? 0);
+  if (!Number.isFinite(base) || base <= 0) {
+    throw new Error('Nominal pembayaran QRIS harus lebih dari 0.');
+  }
+  const fee = Math.ceil(base * 0.0075);
+  const total = base + fee;
+  const orderId = `DEMO-EVT-QRIS-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const income = {
+    id: `demo-income-qris-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    income_date: String(payload.income_date || now.slice(0, 10)).slice(0, 10),
+    scope: payload.scope === 'general' ? 'general' : 'event',
+    event_id: payload.scope === 'general' ? null : (payload.event_id || null),
+    unit_id: payload.unit_id != null && payload.unit_id !== '' ? Number(payload.unit_id) : null,
+    category: String(payload.category || 'Iuran Event').trim(),
+    source_name: String(payload.source_name || 'Warga').trim(),
+    amount: base,
+    payment_method: 'qris',
+    reference_number: orderId,
+    description: String(payload.description || payload.category || 'Pembayaran Event via QRIS').trim(),
+    receipt_file_url: null,
+    receipt_file_name: null,
+    recorded_by: payload.recorded_by || null,
+    status: 'pending_qris',
+    verified_by: null,
+    verified_at: null,
+    paid_at: null,
+    verification_note: null,
+    rejection_reason: null,
+    qris_order_id: orderId,
+    qris_provider: 'doku',
+    qris_fee_amount: fee,
+    qris_total_amount: total,
+    created_at: now,
+    updated_at: now,
+    deleted_at: null,
+  };
+  incomes.unshift(income);
+  return {
+    provider: 'doku',
+    provider_label: 'DOKU',
+    order_type: 'event_income',
+    income_id: income.id,
+    parent_order_id: orderId,
+    base_amount: base,
+    qris_fee_amount: fee,
+    qris_fee_rate: 0.0075,
+    total_amount: total,
+    qr_content: `00020101021226550012COM.DOKU.WWW011893600899000010181002061018100303UKE51440014ID.CO.QRIS.WWW0215ID10265631295470303UKE5204864153033605407${total.toFixed(2)}5802ID5921Palm Village - Event6005BOGOR61051691462440703A015033${orderId}6304ABCD`,
+    demo: true,
+  };
+}
+
+export function verifyDemoEventQrisOrder(parentOrderId) {
+  const orderId = String(parentOrderId || '').trim();
+  const index = incomes.findIndex((item) => item.qris_order_id === orderId && !item.deleted_at);
+  if (index < 0) return null;
+  const now = new Date().toISOString();
+  if (incomes[index].status === 'pending_qris') {
+    incomes[index] = {
+      ...incomes[index],
+      status: 'verified',
+      verified_by: null,
+      verified_at: now,
+      paid_at: now,
+      verification_note: 'Terverifikasi otomatis oleh sistem (QRIS DOKU)',
+      updated_at: now,
+    };
+  }
+  const statusMap = {
+    verified: 'settlement',
+    cancelled: 'cancel',
+    expired: 'expire',
+    failed: 'failure',
+    pending_qris: 'pending',
+  };
+  return {
+    parent_order_id: orderId,
+    order_type: 'event_income',
+    income_id: incomes[index].id,
+    transaction_status: statusMap[incomes[index].status] || 'pending',
+    fraud_status: 'accept',
+    payment_type: 'qris',
+    provider: 'doku',
+    income: { ...incomes[index] },
+  };
+}
+
+export function cancelDemoEventQrisOrder({ parent_order_id = null, income_id = null } = {}) {
+  const index = incomes.findIndex(
+    (item) =>
+      !item.deleted_at &&
+      ((parent_order_id && item.qris_order_id === parent_order_id) ||
+        (income_id && item.id === income_id))
+  );
+  if (index < 0) return null;
+  if (!['pending_qris', 'pending_verification', 'rejected'].includes(incomes[index].status)) {
+    throw new Error('Transaksi sudah terverifikasi dan tidak dapat dibatalkan.');
+  }
+  incomes[index] = {
+    ...incomes[index],
+    status: 'cancelled',
+    updated_at: new Date().toISOString(),
+  };
+  return { id: incomes[index].id, status: 'cancelled' };
 }
 
 export function updateDemoIncome(id, payload) {

@@ -58,12 +58,28 @@ if(rawUnitId!==undefined){
 }
 const update={income_date:b.income_date||income.income_date,scope:newScope,event_id:newEventId??null,unit_id:newScope==='event'?parsedUnitId:null,category:b.category?.trim()||income.category,source_name:b.source_name?.trim()||income.source_name,amount:ctx.amount??Number(income.amount),payment_method:b.payment_method||income.payment_method,reference_number:b.reference_number??income.reference_number??null,description:b.description?.trim()||income.description};
 if(!update.category||!update.source_name||!update.description)return[{json:fail(400,'VALIDATION_ERROR','Kategori, sumber, dan deskripsi tidak boleh kosong.')}];
+if(income.payment_method==='qris'&&(income.status==='verified'||income.qris_order_id)&&(Number(update.amount)!==Number(income.amount)||update.payment_method!=='qris'))return[{json:fail(409,'QRIS_IMMUTABLE','Nominal dan metode transaksi QRIS resmi tidak dapat diubah secara manual.')}];
+if(b.status!==undefined&&b.status!==income.status){
+  if(income.status!=='pending_verification'||!['verified','rejected'].includes(b.status))return[{json:fail(409,'INVALID_STATUS','Perubahan status hanya diizinkan dari pending_verification ke verified atau rejected melalui verifikasi resmi.')}];
+  if(b.status==='rejected'&&!String(b.rejection_reason||b.reason||'').trim())return[{json:fail(400,'VALIDATION_ERROR','Alasan penolakan wajib diisi.')}];
+  update.status=b.status;
+  update.verified_by=ctx.actor.id;
+  update.verified_at=now;
+  update.verification_note=b.status==='verified'?(String(b.verification_note||b.note||'Diverifikasi oleh verifier').trim()):null;
+  update.rejection_reason=b.status==='rejected'?String(b.rejection_reason||b.reason||'').trim():null;
+}else{
+  update.status=income.status;
+  update.verified_by=income.verified_by??null;
+  update.verified_at=income.verified_at??null;
+  update.verification_note=income.verification_note??null;
+  update.rejection_reason=income.rejection_reason??null;
+}
 return[{json:{ready:true,income_id:income.id,update,actor:ctx.actor,request_id:ctx.request_id,before:income}}];
 ` } } });
 
 const updateReady = ifElse({ version: 2.3, config: { name: 'Update Ready?', position: [2960, 20], parameters: { conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 }, conditions: [{ leftValue: expr('{{ $json.ready }}'), operator: { type: 'boolean', operation: 'true' }, rightValue: true }], combinator: 'and' } } } });
 
-const doUpdate = node({ type: 'n8n-nodes-base.supabase', version: 1, config: { name: 'Update Income', position: [3240, -60], parameters: { resource: 'row', operation: 'update', tableId: 'non_ipl_incomes', filterType: 'manual', matchType: 'allFilters', filters: { conditions: [{ keyName: 'id', condition: 'eq', keyValue: expr('{{ $json.income_id }}') }] }, dataToSend: 'defineBelow', fieldsUi: { fieldValues: [{ fieldId: 'income_date', fieldValue: expr('{{ $json.update.income_date }}') }, { fieldId: 'scope', fieldValue: expr('{{ $json.update.scope }}') }, { fieldId: 'event_id', fieldValue: expr('{{ $json.update.event_id }}') }, { fieldId: 'unit_id', fieldValue: expr('{{ $json.update.unit_id }}') }, { fieldId: 'category', fieldValue: expr('{{ $json.update.category }}') }, { fieldId: 'source_name', fieldValue: expr('{{ $json.update.source_name }}') }, { fieldId: 'amount', fieldValue: expr('{{ $json.update.amount }}') }, { fieldId: 'payment_method', fieldValue: expr('{{ $json.update.payment_method }}') }, { fieldId: 'reference_number', fieldValue: expr('{{ $json.update.reference_number }}') }, { fieldId: 'description', fieldValue: expr('{{ $json.update.description }}') }] } }, credentials: { supabaseApi: newCredential('PV Supabase Service Role') } } });
+const doUpdate = node({ type: 'n8n-nodes-base.supabase', version: 1, config: { name: 'Update Income', position: [3240, -60], parameters: { resource: 'row', operation: 'update', tableId: 'non_ipl_incomes', filterType: 'manual', matchType: 'allFilters', filters: { conditions: [{ keyName: 'id', condition: 'eq', keyValue: expr('{{ $json.income_id }}') }] }, dataToSend: 'defineBelow', fieldsUi: { fieldValues: [{ fieldId: 'income_date', fieldValue: expr('{{ $json.update.income_date }}') }, { fieldId: 'scope', fieldValue: expr('{{ $json.update.scope }}') }, { fieldId: 'event_id', fieldValue: expr('{{ $json.update.event_id }}') }, { fieldId: 'unit_id', fieldValue: expr('{{ $json.update.unit_id }}') }, { fieldId: 'category', fieldValue: expr('{{ $json.update.category }}') }, { fieldId: 'source_name', fieldValue: expr('{{ $json.update.source_name }}') }, { fieldId: 'amount', fieldValue: expr('{{ $json.update.amount }}') }, { fieldId: 'payment_method', fieldValue: expr('{{ $json.update.payment_method }}') }, { fieldId: 'reference_number', fieldValue: expr('{{ $json.update.reference_number }}') }, { fieldId: 'description', fieldValue: expr('{{ $json.update.description }}') }, { fieldId: 'status', fieldValue: expr('{{ $json.update.status }}') }, { fieldId: 'verified_by', fieldValue: expr('{{ $json.update.verified_by }}') }, { fieldId: 'verified_at', fieldValue: expr('{{ $json.update.verified_at }}') }, { fieldId: 'verification_note', fieldValue: expr('{{ $json.update.verification_note }}') }, { fieldId: 'rejection_reason', fieldValue: expr('{{ $json.update.rejection_reason }}') }] } }, credentials: { supabaseApi: newCredential('PV Supabase Service Role') } } });
 
 const buildAudit = node({ type: 'n8n-nodes-base.code', version: 2, config: { name: 'Build Income Update Audit', position: [3520, -60], parameters: { mode: 'runOnceForAllItems', language: 'javaScript', jsCode: `const income=$input.first()?.json??{},ctx=$items('Prepare Income Update',0,0)?.[0]?.json??{}; return[{json:{income,request_id:ctx.request_id,audit:{actor_id:ctx.actor?.id??null,actor_email:ctx.actor?.email??null,entity_id:income.id,metadata:{before:ctx.before,after:income}}}}];` } } });
 

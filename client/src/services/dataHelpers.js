@@ -205,6 +205,42 @@ export function canManageEventFinance(role, assignmentRole = null, isReadOnly = 
   return assignmentRole === 'event_treasurer';
 }
 
+export function canDirectVerifyEventIncome(role, assignmentRole = null, { isReadOnly = false } = {}) {
+  return canManageEventFinance(role, assignmentRole, isReadOnly);
+}
+
+export function canVerifyEventIncome(role, assignmentRole = null, options = {}) {
+  return canDirectVerifyEventIncome(role, assignmentRole, options);
+}
+
+export function canSelfPayEvent(role, event, { assignmentRole = null, isReadOnly = false, qrisEnabled = true } = {}) {
+  if (!event || event.deleted_at || event.status !== 'active') return false;
+  if (isReadOnly || role === 'admin_viewer') {
+    return (role === 'admin' || role === 'admin_viewer') && Boolean(qrisEnabled);
+  }
+  if (role === 'admin' || role === 'bendahara' || assignmentRole) {
+    return true;
+  }
+  if (['warga', 'pengurus'].includes(role)) {
+    return Boolean(event.is_finance_viewable_by_warga);
+  }
+  return false;
+}
+
+export function getEventPaymentMethodAvailability(
+  role,
+  assignmentRole = null,
+  { qrisEnabled = false, isReadOnly = false } = {}
+) {
+  const isVerifier = canVerifyEventIncome(role, assignmentRole, { isReadOnly });
+  return {
+    canCash: isVerifier,
+    canTransfer: !isReadOnly && role !== 'admin_viewer' && PAYMENT_ROLES.includes(role),
+    canQris: canUseQrisPayment(role, { qrisEnabled, isReadOnly }),
+    isAutoVerifiedManual: isVerifier,
+  };
+}
+
 export function canDownloadAllEventReceipts(role, assignmentRole = null) {
   if (hasMinRole(role, 'pengurus')) return true;
   return ['event_leader', 'event_treasurer', 'coordinator_member'].includes(assignmentRole);
@@ -226,8 +262,14 @@ export function canManageUsers(role, isReadOnly = false) {
   return role === 'admin' && !isReadOnly;
 }
 
-export function canViewPaymentVerification(role) {
-  return hasMinRole(role, 'bendahara');
+export function canViewPaymentVerification(role, eventAccess = null) {
+  if (hasMinRole(role, 'bendahara')) return true;
+  if (Array.isArray(eventAccess?.events)) {
+    return eventAccess.events.some(
+      (item) => item && (item.assignment_role === 'event_treasurer' || item.can_manage_finance)
+    );
+  }
+  return false;
 }
 
 export function canViewSettings(role) {

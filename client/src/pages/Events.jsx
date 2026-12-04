@@ -16,9 +16,12 @@ import {
   fetchUnits,
   fetchResidents,
   fetchEventFinanceReport,
+  fetchNonIplIncomes,
 } from '../services/dataService';
 import {
   canManageMasterEvent,
+  canSelfPayEvent,
+  canVerifyEventIncome,
   formatDateTime,
   formatRupiah,
   hasMinRole,
@@ -92,6 +95,7 @@ export default function Events() {
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState('all');
   const [editingEvent, setEditingEvent] = useState(null);
+  const [pendingCountsByEvent, setPendingCountsByEvent] = useState({});
 
   // Target modal state
   const [targetModalEvent, setTargetModalEvent] = useState(null);
@@ -130,6 +134,29 @@ export default function Events() {
           .filter((item) => item.is_assigned || Boolean(item.assignment_role))
           .map((item) => item.event_id)
       );
+
+      // Fetch pending verification counts per event for verifiers (Admin, Bendahara, Event Treasurer)
+      const treasurerEventIds = new Set(
+        (accessData?.events || [])
+          .filter((item) => item.assignment_role === 'event_treasurer' || item.can_manage_finance)
+          .map((item) => item.event_id)
+      );
+      if (isFinanceManager || treasurerEventIds.size > 0) {
+        fetchNonIplIncomes(token, { scope: 'event', status: 'pending_verification' })
+          .then((pendingRows) => {
+            const counts = {};
+            (pendingRows || []).forEach((row) => {
+              if (!row?.event_id) return;
+              if (String(row.status || '') !== 'pending_verification') return;
+              if (!isFinanceManager && !treasurerEventIds.has(row.event_id)) return;
+              counts[row.event_id] = (counts[row.event_id] || 0) + 1;
+            });
+            setPendingCountsByEvent(counts);
+          })
+          .catch(() => setPendingCountsByEvent({}));
+      } else {
+        setPendingCountsByEvent({});
+      }
 
       // Only prefetch committee members for Pengurus+ (never for warga)
       validEvents.forEach((ev) => {
@@ -456,6 +483,14 @@ export default function Events() {
             const accessItem = (access.events || []).find((item) => item.event_id === event.id);
             const isAssigned = assignedEventIds.has(event.id);
             const isEventTreasurer = accessItem?.assignment_role === 'event_treasurer';
+            const canSelfPay = canSelfPayEvent(role, event, {
+              assignmentRole: accessItem?.assignment_role || null,
+              isReadOnly,
+            });
+            const canVerifyThisEvent = canVerifyEventIncome(role, accessItem?.assignment_role || null, {
+              isReadOnly,
+            });
+            const pendingCountForEvent = canVerifyThisEvent ? (pendingCountsByEvent[event.id] || 0) : 0;
             const canManage = canManageMaster || isAssigned;
             // Kelola Panitia & status Ketua/Bendahara hanya untuk Pengurus ke atas sampai Admin
             const showCommitteeInfo = isPengurusOrAbove && (canManageMaster || isFinanceManager || isAssigned);
@@ -509,6 +544,11 @@ export default function Events() {
                         </span>
                       )
                     )}
+                    {pendingCountForEvent > 0 && (
+                      <span className="px-2.5 py-0.5 rounded-full border bg-amber-100 text-amber-800 border-amber-300 font-bold">
+                        ⏳ {pendingCountForEvent} Menunggu Verifikasi
+                      </span>
+                    )}
                   </div>
 
                   {/* Documentation Link Preview */}
@@ -556,6 +596,14 @@ export default function Events() {
                     <Link className="pv-btn-primary py-1.5 text-xs" to={`/events/${event.id}`}>
                       {showCommitteeInfo || isEventTreasurer ? 'Lihat Keuangan' : 'Lihat Keuangan Berjalan'}
                     </Link>
+                    {canSelfPay && (
+                      <Link
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors"
+                        to={`/events/${event.id}?action=pay`}
+                      >
+                        💳 Bayar Event
+                      </Link>
+                    )}
                     {showCommitteeInfo && (
                       <button type="button" className="pv-btn-ghost py-1.5 text-xs" onClick={() => toggleMembers(event.id)}>
                         {expandedEvents[event.id] ? 'Tutup Panitia' : 'Kelola Panitia'}

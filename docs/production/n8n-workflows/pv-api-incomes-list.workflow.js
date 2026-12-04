@@ -279,6 +279,8 @@ const filterAndBuildList = node({
         "const payloadBody = $items('POST /portal-v1/incomes/list', 0, 0)?.[0]?.json?.body ?? {};\n" +
         "const filterScope = payloadBody.scope ?? null;\n" +
         "const filterEventId = payloadBody.event_id ?? null;\n" +
+        "const filterStatus = payloadBody.status ?? null;\n" +
+        "const includeTransient = Boolean(payloadBody.include_transient);\n" +
         "const filterFrom = payloadBody.from ?? null;\n" +
         "const filterTo = payloadBody.to ?? null;\n" +
         "const filterCategory = payloadBody.category ?? null;\n" +
@@ -287,19 +289,33 @@ const filterAndBuildList = node({
         "const activeAssignments = assignmentRows.filter((row) => row && !row.revoked_at);\n" +
         "const allowedEventIds = new Set(activeAssignments.map((row) => row.event_id));\n" +
         "const canViewAll = actorRole === 'admin' || actorRole === 'bendahara';\n" +
-        "const visibleIncomes = incomesRows.filter((income) => {\n" +
-        "  if (income.deleted_at) return false;\n" +
-        "  if (!canViewAll) {\n" +
-        "    if (income.scope === 'general') return false;\n" +
-        "    if (income.scope === 'event' && !allowedEventIds.has(income.event_id)) return false;\n" +
-        "  }\n" +
-        "  if (filterScope && income.scope !== filterScope) return false;\n" +
-        "  if (filterEventId && income.event_id !== filterEventId) return false;\n" +
-        "  if (filterCategory && income.category !== filterCategory) return false;\n" +
-        "  if (filterFrom && new Date(income.income_date) < new Date(filterFrom)) return false;\n" +
-        "  if (filterTo && new Date(income.income_date) > new Date(filterTo)) return false;\n" +
-        "  return true;\n" +
-        "});\n" +
+        "function resolveStatus(income) {\n" +
+        "  if (income.status) return String(income.status);\n" +
+        "  const desc = String(income.description || '');\n" +
+        "  if (desc.includes('[STATUS:rejected]')) return 'rejected';\n" +
+        "  if (desc.includes('[STATUS:pending_verification]')) return 'pending_verification';\n" +
+        "  return 'verified';\n" +
+        "}\n" +
+        "const visibleIncomes = incomesRows\n" +
+        "  .map((income) => ({ ...income, status: resolveStatus(income) }))\n" +
+        "  .filter((income) => {\n" +
+        "    if (income.deleted_at) return false;\n" +
+        "    const isOwn = income.recorded_by && String(income.recorded_by) === String(actor.id);\n" +
+        "    if (!canViewAll) {\n" +
+        "      if (income.scope === 'general' && !isOwn) return false;\n" +
+        "      if (income.scope === 'event' && !allowedEventIds.has(income.event_id) && !isOwn) return false;\n" +
+        "    }\n" +
+        "    if (!includeTransient && !filterStatus && ['pending_qris', 'cancelled', 'expired', 'failed'].includes(income.status)) {\n" +
+        "      return false;\n" +
+        "    }\n" +
+        "    if (filterStatus && income.status !== filterStatus) return false;\n" +
+        "    if (filterScope && income.scope !== filterScope) return false;\n" +
+        "    if (filterEventId && income.event_id !== filterEventId) return false;\n" +
+        "    if (filterCategory && income.category !== filterCategory) return false;\n" +
+        "    if (filterFrom && new Date(income.income_date) < new Date(filterFrom)) return false;\n" +
+        "    if (filterTo && new Date(income.income_date) > new Date(filterTo)) return false;\n" +
+        "    return true;\n" +
+        "  });\n" +
         "visibleIncomes.sort((a, b) => new Date(b.income_date) - new Date(a.income_date) || new Date(b.created_at) - new Date(a.created_at));\n" +
         "const response = {\n" +
         "  ok: true,\n" +

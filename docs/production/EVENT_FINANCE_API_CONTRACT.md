@@ -61,11 +61,21 @@ Error:
 | `PV API - Event Members Assign` | `/events/members/assign` | Admin / Bendahara | `member` |
 | `PV API - Event Members Revoke` | `/events/members/revoke` | Admin / Bendahara | `member` |
 | `PV API - Events My Access` | `/events/my-access` | Any approved active user | `global`, `events` |
-| `PV API - Incomes List` | `/incomes/list` | Admin/Bendahara general and all events, assigned event users scoped | `incomes` |
-| `PV API - Incomes Create` | `/incomes/create` | Admin/Bendahara general and all events, event treasurer assigned event only | `income` |
-| `PV API - Incomes Update` | `/incomes/update` | Same as create; source and target event must both be authorized | `income` |
+| `PV API - Incomes List` | `/incomes/list` | Admin/Bendahara general and all events, assigned event users scoped, approved users own submissions | `incomes` |
+| `PV API - Incomes Create` | `/incomes/create` | Admin/Bendahara general & all events (auto-verified); assigned `event_treasurer` own active/completed event (auto-verified); approved warga/pengurus self-report `bank_transfer` + proof on open `active` event (`pending_verification`); QRIS rejected here (must use DOKU QRIS checkout) | `income` |
+| `PV API - Incomes Verify` | `/incomes/verify` | Admin/Bendahara all scopes; assigned `event_treasurer` own active/completed event (`pending_verification` -> `verified` or `rejected` with reason) | `income` |
+| `PV API - Incomes Update` | `/incomes/update` | Same as verify; source and target event must both be authorized; cannot mutate verified QRIS amounts | `income` |
 | `PV API - Incomes Delete` | `/incomes/delete` | Same as update | `income` |
 | `PV API - Reports Event Finance` | `/reports/event-finance` | Admin/Bendahara all, assigned users scoped read, approved warga when `is_finance_viewable_by_warga` and status `active`/`completed` | `report` |
+
+Extended QRIS routes supporting `scope = 'event'`:
+
+| Workflow | Route | Behavior for `scope = 'event'` | Data key |
+| --- | --- | --- | --- |
+| `PV API - Payments QRIS Create DOKU` | `/payments/qris/doku/create` | Any approved active user on open `active` event; inserts `non_ipl_incomes` with `status = 'pending_qris'`, `qris_fee_amount = ceil(amount * 0.0075)`, `qris_total_amount = amount + fee` | `parent_order_id`, `qr_content`, `income_id` |
+| `PV API - Payments QRIS Status DOKU` | `/payments/qris/doku/inquiry` | Queries DOKU server-to-server for `EVT-QRIS-*`; auto-verifies `non_ipl_incomes` (`status = 'verified'`, `verified_by = null`) when paid | `transaction_status`, `income` |
+| `PV API - Payments QRIS DOKU Webhook` | `/payments/qris/doku/webhook` | Receives DOKU callback for `EVT-QRIS-*` and atomically verifies `non_ipl_incomes` (`status = 'verified'`) | `accepted` |
+| `PV API - Payments Cancel` | `/payments/cancel` | Cancels `pending_qris` event income (`status = 'cancelled'`) when checkout is aborted | `income_id`, `status` |
 
 Existing routes to extend carefully:
 
@@ -158,6 +168,34 @@ Existing routes to extend carefully:
 }
 ```
 
+`/incomes/verify`
+
+```json
+{
+  "income_id": "uuid",
+  "decision": "approve",
+  "note": "Mutasi bank sesuai",
+  "reason": ""
+}
+```
+*Note: `decision` must be `"approve"` or `"reject"`. When `"reject"`, `reason` is required and cannot be blank.*
+
+`/payments/qris/doku/create` (for `scope = "event"`)
+
+```json
+{
+  "scope": "event",
+  "event_id": "uuid",
+  "unit_id": 12,
+  "income_date": "2026-08-01",
+  "category": "Iuran Event",
+  "source_name": "Siti Rahayu - A no 02",
+  "amount": 150000,
+  "description": "Pembayaran event via QRIS",
+  "provider": "doku"
+}
+```
+
 `/reports/event-finance`
 
 ```json
@@ -173,6 +211,10 @@ Existing routes to extend carefully:
 
 - `event_id` must be a UUID and must reference an event with `deleted_at is null`.
 - New income/expense transactions are rejected for `cancelled` or `archived` events.
+- Warga self-payment (`bank_transfer` or `qris`) is only allowed when event status is `active`, `is_finance_viewable_by_warga = true`, and `unit_id` belongs to the actor's accessible units.
+- Manual `bank_transfer` submitted by non-verifiers (not `admin`, `bendahara`, or active `event_treasurer` of that event) always requires a receipt proof file and enters `pending_verification`.
+- Manual reports (`cash`, `bank_transfer`, `other`) submitted by `admin`, `bendahara`, or active `event_treasurer` of that event are automatically saved as `verified`.
+- QRIS payments (`payment_method = 'qris'`) must be initiated via `/payments/qris/doku/create` (cannot be inserted directly via `/incomes/create`), start as `pending_qris`, and only become `verified` via server-side DOKU webhook/inquiry.
 - `amount` must be positive.
 - `scope = general` requires `event_id = null`.
 - `scope = event` requires `event_id`.
@@ -187,7 +229,7 @@ Required mutation audit actions:
 - `event.create`, `event.update`, `event.delete`
 - `event_target.upsert`
 - `event_member.assign`, `event_member.revoke`
-- `income.create`, `income.update`, `income.delete`
+- `income.create`, `income.update`, `income.delete`, `income.verify`, `income.reject`, `income.qris_verified`, `income.cancel`
 - `expense.create`, `expense.update`, `expense.delete`
 
 Financial/admin mutation workflows should fail closed if the audit insert fails.

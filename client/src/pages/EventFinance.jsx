@@ -1,30 +1,43 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { AiOutlineDownload, AiOutlinePaperClip } from 'react-icons/ai';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { AiOutlineDownload, AiOutlinePaperClip, AiOutlineCheck, AiOutlineClose, AiOutlineCreditCard } from 'react-icons/ai';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import EventUnitTargetsModal from '../components/EventUnitTargetsModal';
+import EventPaymentModal from '../components/EventPaymentModal';
+import QrisCheckoutModal from '../components/QrisCheckoutModal';
 import ProofPreviewModal from '../components/ProofPreviewModal';
+import Modal from '../components/Modal';
 import {
   fetchEventDetail,
   fetchEventFinanceReport,
   fetchMyEventAccess,
   fetchEventMembers,
+  fetchSettings,
   createNonIplIncome,
   updateNonIplIncome,
   deleteNonIplIncome,
+  approveNonIplIncome,
+  rejectNonIplIncome,
+  createNonIplQrisPayment,
+  verifyQrisPayment,
+  cancelEventQrisPayment,
   createExpense,
   updateExpense,
   deleteExpense,
   fetchUnits,
   fetchResidents,
+  IS_DEMO,
 } from '../services/dataService';
 import {
   canDownloadAllEventReceipts,
   canManageEventFinance,
   canManageMasterEvent,
+  canSelfPayEvent,
+  canVerifyEventIncome,
   formatDate,
   formatRupiah,
+  getQrisProviderLabel,
 } from '../services/dataHelpers';
 import {
   buildEventHouseSummary,
@@ -110,6 +123,7 @@ function getHouseStatusBadge(row) {
 
 export default function EventFinance() {
   const { eventId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { role, profile, user, session, isReadOnly } = useAuth();
   const toast = useToast();
   const token = session?.access_token;
@@ -120,6 +134,8 @@ export default function EventFinance() {
   const [members, setMembers] = useState([]);
   const [units, setUnits] = useState([]);
   const [residents, setResidents] = useState([]);
+  const [qrisEnabled, setQrisEnabled] = useState(true);
+  const [qrisProvider, setQrisProvider] = useState('doku');
   const [loading, setLoading] = useState(true);
 
   const [dateFrom, setDateFrom] = useState('');
@@ -130,7 +146,13 @@ export default function EventFinance() {
   const [houseSearch, setHouseSearch] = useState('');
   const [houseFilterMode, setHouseFilterMode] = useState('started'); // started | all | shortfall | paid
   const [showTargetsModal, setShowTargetsModal] = useState(false);
+  const [showPayModal, setShowPayModal] = useState(false);
+  const [payInitialData, setPayInitialData] = useState(null);
+  const [qrisCheckoutData, setQrisCheckoutData] = useState(null);
   const [proofPreviewState, setProofPreviewState] = useState(null);
+  const [rejectingIncome, setRejectingIncome] = useState(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState('');
+  const [verifyingId, setVerifyingId] = useState(null);
 
   const [showIncomeForm, setShowIncomeForm] = useState(false);
   const [showExpenseForm, setShowExpenseForm] = useState(false);
@@ -161,18 +183,23 @@ export default function EventFinance() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [eventData, reportData, accessData, unitsData, residentsData] = await Promise.all([
+      const [eventData, reportData, accessData, unitsData, residentsData, settingsData] = await Promise.all([
         fetchEventDetail(token, eventId),
         fetchEventFinanceReport(token, { eventId }),
         fetchMyEventAccess(token, { role, profileId: profile?.id }),
         fetchUnits(token).catch(() => []),
         fetchResidents(token).catch(() => []),
+        fetchSettings(token).catch(() => null),
       ]);
       setEvent(eventData);
       setReport(reportData);
       setAccess(accessData);
       setUnits(Array.isArray(unitsData) ? unitsData : []);
       setResidents(Array.isArray(residentsData) ? residentsData : []);
+      if (settingsData) {
+        setQrisEnabled(settingsData.qris_enabled ?? true);
+        setQrisProvider(String(settingsData.qris_provider || 'doku').toLowerCase());
+      }
 
       const currentAssign = (accessData?.events || []).find((item) => item.event_id === eventId);
       const canFetchMembers =
@@ -239,7 +266,26 @@ export default function EventFinance() {
       || isPublicFinanceView
     );
   const canManageFinance = canManageEventFinance(role, assignment?.assignment_role, isReadOnly);
+  const canVerifyIncomes =
+    Boolean(report?.can_verify_incomes) && !isReadOnly && role !== 'admin_viewer'
+      ? true
+      : canVerifyEventIncome(role, assignment?.assignment_role, { isReadOnly });
+  const canSelfPay = canSelfPayEvent(role, event, {
+    assignmentRole: assignment?.assignment_role || null,
+    isReadOnly,
+    qrisEnabled,
+  });
   const canManageTargets = canManageMasterEvent(role, isReadOnly);
+
+  useEffect(() => {
+    if (!loading && event && canSelfPay && searchParams.get('action') === 'pay') {
+      setPayInitialData(null);
+      setShowPayModal(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('action');
+      setSearchParams(next, { replace: true });
+    }
+  }, [loading, event, canSelfPay, searchParams, setSearchParams]);
 
   const leaderFromMembers = members.find((m) => m.assignment_role === 'event_leader');
   const treasurersFromMembers = members.filter((m) => m.assignment_role === 'event_treasurer');
@@ -485,6 +531,31 @@ export default function EventFinance() {
 
     setSubmittingIncome(true);
     try {
+      if (!editingIncomeId && incomeForm.payment_method === 'qris') {
+        const baseAmount = Number(incomeForm.amount);
+        const qrisData = await createNonIplQrisPayment(token, {
+          scope: 'event',
+          event_id: eventId,
+          unit_id: sourceSelection === '__OTHER__' ? null : selectedUnitId,
+          income_date: incomeForm.income_date,
+          source_name: finalSource,
+          amount: baseAmount,
+          base_amount: baseAmount,
+          category: incomeForm.category,
+          description: incomeForm.description || `${incomeForm.category} - ${finalSource}`,
+          provider: qrisProvider,
+          recorded_by: profile?.id || null,
+        });
+        handleCancelIncomeForm();
+        setQrisCheckoutData({
+          ...qrisData,
+          category: incomeForm.category,
+          description: incomeForm.description || `${incomeForm.category} - ${finalSource}`,
+        });
+        toast.success(`QRIS ${getQrisProviderLabel(qrisData.provider)} siap dipindai.`);
+        return;
+      }
+
       const payload = {
         ...incomeForm,
         source_name: finalSource,
@@ -493,6 +564,9 @@ export default function EventFinance() {
         scope: 'event',
         event_id: eventId,
         file: selectedIncomeFile,
+        role,
+        assignment_role: assignment?.assignment_role || null,
+        recorded_by: profile?.id || null,
       };
 
       if (editingIncomeId) {
@@ -500,7 +574,7 @@ export default function EventFinance() {
         toast.success('Pemasukan event berhasil diperbarui.');
       } else {
         await createNonIplIncome(token, payload);
-        toast.success('Pemasukan event berhasil dicatat.');
+        toast.success('Pemasukan event berhasil dicatat dan terverifikasi.');
       }
 
       handleCancelIncomeForm();
@@ -510,6 +584,105 @@ export default function EventFinance() {
     } finally {
       setSubmittingIncome(false);
     }
+  };
+
+  const handleApproveIncome = async (income) => {
+    if (!canVerifyIncomes || !income || verifyingId) return;
+    if (!window.confirm(`Verifikasi dan terima pembayaran sebesar ${formatRupiah(income.amount)} dari ${income.source_name}?`)) return;
+    setVerifyingId(income.id);
+    try {
+      await approveNonIplIncome(token, {
+        income_id: income.id,
+        verifiedBy: profile?.full_name || 'Verifier',
+      });
+      toast.success('Pembayaran event berhasil diverifikasi.');
+      await load();
+    } catch (error) {
+      toast.error(error.message || 'Gagal memverifikasi pembayaran.');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleRejectIncomeSubmit = async (e) => {
+    e.preventDefault();
+    if (!canVerifyIncomes || !rejectingIncome || verifyingId) return;
+    if (!rejectReasonInput.trim()) {
+      toast.error('Alasan penolakan wajib diisi.');
+      return;
+    }
+    setVerifyingId(rejectingIncome.id);
+    try {
+      await rejectNonIplIncome(token, {
+        income_id: rejectingIncome.id,
+        reason: rejectReasonInput.trim(),
+        rejectedBy: profile?.full_name || 'Verifier',
+      });
+      toast.warning('Pembayaran event ditolak.');
+      setRejectingIncome(null);
+      setRejectReasonInput('');
+      await load();
+    } catch (error) {
+      toast.error(error.message || 'Gagal menolak pembayaran.');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleConfirmQrisCheckout = async () => {
+    if (!qrisCheckoutData) return;
+    try {
+      let verification = null;
+      let transactionStatus = '';
+      let fraudStatus = '';
+      const checkoutProvider = qrisCheckoutData.provider || qrisProvider || 'doku';
+
+      if (IS_DEMO || qrisCheckoutData.demo) {
+        verification = await verifyQrisPayment(token, {
+          parent_order_id: qrisCheckoutData.parent_order_id,
+          provider: checkoutProvider,
+        });
+        transactionStatus = String(verification?.transaction_status || 'settlement').toLowerCase();
+        fraudStatus = String(verification?.fraud_status || 'accept').toLowerCase();
+      } else {
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          verification = await verifyQrisPayment(token, {
+            parent_order_id: qrisCheckoutData.parent_order_id,
+            provider: checkoutProvider,
+          });
+          transactionStatus = String(verification?.transaction_status || '').toLowerCase();
+          fraudStatus = String(verification?.fraud_status || '').toLowerCase();
+          if (transactionStatus !== 'pending' || attempt === 5) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 3000));
+        }
+      }
+
+      if (transactionStatus === 'settlement' || (transactionStatus === 'capture' && fraudStatus === 'accept')) {
+        toast.success('Pembayaran QRIS terverifikasi otomatis oleh sistem!');
+      } else if (transactionStatus === 'pending') {
+        toast.info('Sistem belum menerima konfirmasi lunas. Status akan terverifikasi otomatis saat pembayaran selesai.');
+      } else if (['expire', 'cancel', 'deny', 'failure'].includes(transactionStatus)) {
+        toast.warning('Pembayaran QRIS tidak berhasil. Anda dapat mencoba membayar ulang.');
+      } else {
+        toast.info('Status pembayaran QRIS sedang diperiksa oleh sistem.');
+      }
+    } catch (err) {
+      toast.info(err?.message || 'Status pembayaran QRIS belum dapat diperiksa.');
+    } finally {
+      setQrisCheckoutData(null);
+      await load();
+    }
+  };
+
+  const handleCancelQrisCheckout = async () => {
+    const orderId = qrisCheckoutData?.parent_order_id;
+    const incomeId = qrisCheckoutData?.income_id;
+    setQrisCheckoutData(null);
+    if (orderId || incomeId) {
+      await cancelEventQrisPayment(token, { parent_order_id: orderId, income_id: incomeId }).catch(() => null);
+    }
+    toast.info('Pembayaran QRIS dibatalkan. Anda dapat memilih metode lain kapan saja.');
+    await load();
   };
 
   const handleDeleteIncome = async (id) => {
@@ -713,6 +886,14 @@ export default function EventFinance() {
   const filteredTotalExpense = expenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const filteredNet = filteredTotalIncome - filteredTotalExpense;
 
+  const myHouseRows = (houseSummary.rows || []).filter((r) => accessibleUnitIds.has(Number(r.unit_id)));
+  const isOwnRejectedIncome = (inc) =>
+    parseIncomeVerificationStatus(inc) === 'rejected' &&
+    ((inc.recorded_by && profile?.id && String(inc.recorded_by) === String(profile.id)) ||
+      (inc.unit_id != null && accessibleUnitIds.has(Number(inc.unit_id))));
+  const hasActionColumn =
+    canManageFinance || canVerifyIncomes || incomes.some(isOwnRejectedIncome);
+
   const handleExportCSV = () => {
     const rows = [
       ['Tipe', 'Tanggal', 'Kategori', 'Sumber/Keterangan', 'Metode', 'Status', 'Nominal']
@@ -811,17 +992,32 @@ export default function EventFinance() {
           </div>
         </div>
 
-        {/* Documentation Link Button */}
-        {event.documentation_url && (
-          <a
-            href={event.documentation_url}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-2 rounded-lg shadow-sm transition-colors"
-          >
-            <span>📁</span> Buka Folder Dokumentasi Kegiatan
-          </a>
-        )}
+        {/* Header Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2">
+          {canSelfPay && (
+            <button
+              type="button"
+              onClick={() => {
+                setPayInitialData(null);
+                setShowPayModal(true);
+              }}
+              className="inline-flex items-center gap-2 bg-forest-800 hover:bg-forest-700 text-gold-400 text-xs font-bold px-4 py-2.5 rounded-lg shadow-sm transition-colors"
+            >
+              <AiOutlineCreditCard className="text-base" />
+              <span>Bayar / Lapor Pembayaran Event</span>
+            </button>
+          )}
+          {event.documentation_url && (
+            <a
+              href={event.documentation_url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-2 rounded-lg shadow-sm transition-colors"
+            >
+              <span>📁</span> Buka Folder Dokumentasi Kegiatan
+            </a>
+          )}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-3 bg-white p-4 rounded-xl shadow-sm border border-forest-100">
@@ -834,10 +1030,57 @@ export default function EventFinance() {
       </div>
 
       {!canManageFinance && (
-        <div className="bg-blue-50 border border-blue-200 text-blue-700 px-4 py-2.5 rounded-lg text-xs sm:text-sm">
-          {role === 'warga'
-            ? 'Mode Read-Only Warga: Anda melihat laporan keuangan berjalan event ini untuk transparansi warga.'
-            : 'Mode Read-Only: Anda hanya dapat memantau laporan keuangan event ini tanpa mengubah transaksi.'}
+        <div className="bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 rounded-lg text-xs sm:text-sm flex flex-wrap items-center justify-between gap-2">
+          <span>
+            {canSelfPay
+              ? 'Transparansi & Pembayaran Event: Anda dapat memantau laporan keuangan berjalan sekaligus membayar atau mengirim bukti transfer event untuk rumah Anda sendiri.'
+              : role === 'warga'
+              ? 'Mode Read-Only Warga: Anda melihat laporan keuangan berjalan event ini untuk transparansi warga.'
+              : 'Mode Read-Only: Anda hanya dapat memantau laporan keuangan event ini tanpa mengubah transaksi.'}
+          </span>
+        </div>
+      )}
+
+      {myHouseRows.length > 0 && canSelfPay && (
+        <div className="pv-card border-gold-200 bg-gradient-to-r from-forest-50 via-white to-gold-50/40 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <p className="text-xs font-bold uppercase tracking-wide text-forest-700">
+                🏠 Status Kontribusi Rumah Anda
+              </p>
+              <div className="flex flex-wrap gap-3 text-xs">
+                {myHouseRows.map((row) => (
+                  <div key={row.unit_id} className="flex flex-wrap items-center gap-2 rounded-lg bg-white border border-forest-200 px-3 py-1.5 shadow-xs">
+                    <span className="font-bold text-forest-900">{row.house_label}</span>
+                    {houseSummary.has_house_target && getHouseStatusBadge(row)}
+                    <span className="text-forest-600">
+                      Terverifikasi: <strong className="text-emerald-700">{formatRupiah(row.paid_amount)}</strong>
+                    </span>
+                    {row.pending_amount > 0 && (
+                      <span className="text-amber-700 font-medium">
+                        (⏳ Pending: {formatRupiah(row.pending_amount)})
+                      </span>
+                    )}
+                    {houseSummary.has_house_target && row.remaining_amount > 0 && (
+                      <span className="text-red-600 font-semibold">
+                        Kurang: {formatRupiah(row.remaining_amount)}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPayInitialData(null);
+                setShowPayModal(true);
+              }}
+              className="pv-btn-primary text-xs py-2 px-3.5"
+            >
+              💳 Bayar Sekarang
+            </button>
+          </div>
         </div>
       )}
 
@@ -1092,23 +1335,52 @@ export default function EventFinance() {
 
       {/* Rincian Pemasukan */}
       <div className="pv-card overflow-hidden">
-        <div className="border-b border-forest-100 px-5 py-4 flex justify-between items-center">
-          <h2 className="font-semibold text-forest-900">Rincian Pemasukan</h2>
-          {canManageFinance && (
-            <button
-              className="pv-btn-primary py-1 px-3 text-xs"
-              onClick={() => {
-                if (showIncomeForm) {
-                  handleCancelIncomeForm();
-                } else {
-                  setShowIncomeForm(true);
-                }
-              }}
-            >
-              {showIncomeForm ? 'Batal' : '+ Pemasukan'}
-            </button>
-          )}
+        <div className="border-b border-forest-100 px-5 py-4 flex flex-wrap justify-between items-center gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="font-semibold text-forest-900">Rincian Pemasukan</h2>
+            {canVerifyIncomes && pendingIncomes.length > 0 && (
+              <span className="inline-flex items-center rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-xs font-bold text-amber-800">
+                ⏳ {pendingIncomes.length} Menunggu Verifikasi
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {canSelfPay && !canManageFinance && (
+              <button
+                type="button"
+                className="pv-btn-primary py-1.5 px-3 text-xs"
+                onClick={() => {
+                  setPayInitialData(null);
+                  setShowPayModal(true);
+                }}
+              >
+                + Bayar / Upload Bukti
+              </button>
+            )}
+            {canManageFinance && (
+              <button
+                className="pv-btn-primary py-1 px-3 text-xs"
+                onClick={() => {
+                  if (showIncomeForm) {
+                    handleCancelIncomeForm();
+                  } else {
+                    setShowIncomeForm(true);
+                  }
+                }}
+              >
+                {showIncomeForm ? 'Batal' : '+ Pemasukan'}
+              </button>
+            )}
+          </div>
         </div>
+
+        {canVerifyIncomes && pendingIncomes.length > 0 && (
+          <div className="bg-amber-50 border-b border-amber-200 px-5 py-2.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              ⏳ Terdapat <strong>{pendingIncomes.length} bukti transfer warga</strong> ({formatRupiah(filteredPendingIncome)}) menunggu verifikasi Bendahara Event / Bendahara Perumahan / Admin.
+            </span>
+          </div>
+        )}
 
         {canManageFinance && showIncomeForm && (
           <form className="p-5 border-b border-forest-100 bg-forest-50 grid gap-3 md:grid-cols-2" onSubmit={submitIncome}>
@@ -1216,10 +1488,16 @@ export default function EventFinance() {
               >
                 <option value="cash">💵 Tunai / Cash</option>
                 <option value="bank_transfer">🏦 Transfer Bank</option>
-                <option value="qris">📱 QRIS</option>
+                {!editingIncomeId && qrisEnabled && <option value="qris">📱 QRIS (+0,75% Otomatis Sistem)</option>}
                 <option value="other">Lainnya</option>
               </select>
             </div>
+
+            {incomeForm.payment_method === 'qris' && !editingIncomeId && (
+              <div className="md:col-span-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                ⚡ <strong>Pembayaran QRIS Otomatis:</strong> Setelah klik tombol simpan, kode QRIS resmi (+0,75% biaya admin ditanggung pembayar) akan dibuat dan diverifikasi otomatis oleh sistem saat lunas.
+              </div>
+            )}
 
             <div className="md:col-span-2">
               <label className="block text-xs font-medium text-forest-700 mb-1">Deskripsi / Catatan</label>
@@ -1233,59 +1511,61 @@ export default function EventFinance() {
             </div>
 
             {/* Bukti Pemasukan File Upload */}
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-forest-700 mb-1">
-                Bukti Pemasukan / Transfer <span className="text-forest-400 font-normal">(opsional, JPG/PNG, maks 2 MB)</span>
-              </label>
-              <label
-                className={`flex items-center gap-3 p-3 border-2 border-dashed border-forest-200 rounded-lg transition-colors ${
-                  submittingIncome ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:border-gold-400 hover:bg-forest-50/50'
-                }`}
-              >
-                <AiOutlinePaperClip size={20} className="text-forest-400 shrink-0" />
-                <span className="text-xs text-forest-600 flex-1 truncate">
-                  {selectedIncomeFile
-                    ? `📎 ${selectedIncomeFile.name} (${(selectedIncomeFile.size / 1024).toFixed(0)} KB)`
-                    : existingIncomeReceipt
-                    ? `Tersimpan: ${existingIncomeReceipt.name}`
-                    : incomeFileName || 'Pilih file bukti transfer / kwitansi (JPG/PNG)'}
-                </span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png"
-                  className="hidden"
-                  onChange={handleIncomeFile}
-                  disabled={submittingIncome}
-                />
-              </label>
-              {incomeUploadError && (
-                <p className="text-[11px] text-red-600 mt-1">⚠️ {incomeUploadError}</p>
-              )}
-              {(selectedIncomeFile || existingIncomeReceipt) && (
-                <div className="flex items-center justify-between mt-1 text-[11px]">
-                  {existingIncomeReceipt?.url && !selectedIncomeFile && (
-                    <a
-                      href={existingIncomeReceipt.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-emerald-700 hover:text-emerald-900 underline font-medium"
-                    >
-                      Lihat bukti saat ini ↗
-                    </a>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleRemoveIncomeFile}
+            {incomeForm.payment_method !== 'qris' && (
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-forest-700 mb-1">
+                  Bukti Pemasukan / Transfer <span className="text-forest-400 font-normal">(opsional, JPG/PNG, maks 2 MB)</span>
+                </label>
+                <label
+                  className={`flex items-center gap-3 p-3 border-2 border-dashed border-forest-200 rounded-lg transition-colors ${
+                    submittingIncome ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:border-gold-400 hover:bg-forest-50/50'
+                  }`}
+                >
+                  <AiOutlinePaperClip size={20} className="text-forest-400 shrink-0" />
+                  <span className="text-xs text-forest-600 flex-1 truncate">
+                    {selectedIncomeFile
+                      ? `📎 ${selectedIncomeFile.name} (${(selectedIncomeFile.size / 1024).toFixed(0)} KB)`
+                      : existingIncomeReceipt
+                      ? `Tersimpan: ${existingIncomeReceipt.name}`
+                      : incomeFileName || 'Pilih file bukti transfer / kwitansi (JPG/PNG)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png"
+                    className="hidden"
+                    onChange={handleIncomeFile}
                     disabled={submittingIncome}
-                    className={`ml-auto ${
-                      submittingIncome ? 'text-forest-300 cursor-not-allowed' : 'text-red-500 hover:text-red-700'
-                    }`}
-                  >
-                    Hapus file
-                  </button>
-                </div>
-              )}
-            </div>
+                  />
+                </label>
+                {incomeUploadError && (
+                  <p className="text-[11px] text-red-600 mt-1">⚠️ {incomeUploadError}</p>
+                )}
+                {(selectedIncomeFile || existingIncomeReceipt) && (
+                  <div className="flex items-center justify-between mt-1 text-[11px]">
+                    {existingIncomeReceipt?.url && !selectedIncomeFile && (
+                      <a
+                        href={existingIncomeReceipt.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-emerald-700 hover:text-emerald-900 underline font-medium"
+                      >
+                        Lihat bukti saat ini ↗
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleRemoveIncomeFile}
+                      disabled={submittingIncome}
+                      className={`ml-auto ${
+                        submittingIncome ? 'text-forest-300 cursor-not-allowed' : 'text-red-500 hover:text-red-700'
+                      }`}
+                    >
+                      Hapus file
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="submit"
@@ -1296,7 +1576,9 @@ export default function EventFinance() {
                 ? 'Menyimpan...'
                 : editingIncomeId
                 ? 'Simpan Perubahan Pemasukan'
-                : 'Simpan Pemasukan'}
+                : incomeForm.payment_method === 'qris'
+                ? '💳 Buat QRIS Event →'
+                : 'Simpan & Verifikasi Otomatis'}
             </button>
           </form>
         )}
@@ -1312,7 +1594,7 @@ export default function EventFinance() {
                   <th className="px-5 py-3 text-right">Nominal</th>
                   <th className="px-5 py-3 text-center">Bukti</th>
                   <th className="px-5 py-3 text-center">Kuitansi</th>
-                  {canManageFinance && <th className="px-5 py-3 text-center">Aksi</th>}
+                  {hasActionColumn && <th className="px-5 py-3 text-center">Aksi</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-forest-100">
@@ -1324,8 +1606,9 @@ export default function EventFinance() {
                   const canDownloadReceipt = Boolean(
                     receiptMeta && (canDownloadAllReceipts || accessibleUnitIds.has(Number(receiptMeta.unit_id)))
                   );
+                  const showResubmit = isOwnRejectedIncome(income) && canSelfPay;
                   return (
-                    <tr key={income.id}>
+                    <tr key={income.id} className={incStatus === 'pending_verification' ? 'bg-amber-50/40' : ''}>
                       <td className="px-5 py-3 whitespace-nowrap">{formatDate(income.income_date)}</td>
                       <td className="px-5 py-3">
                         <div className="flex items-center gap-2 flex-wrap">
@@ -1335,9 +1618,19 @@ export default function EventFinance() {
                               Ke-{receiptMeta.payment_sequence}
                             </span>
                           )}
+                          {incStatus === 'verified' && income.payment_method === 'qris' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 font-semibold">
+                              ⚡ Otomatis (QRIS)
+                            </span>
+                          )}
                           {incStatus === 'pending_verification' && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
                               Menunggu Verifikasi
+                            </span>
+                          )}
+                          {incStatus === 'pending_qris' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-semibold">
+                              Menunggu Pembayaran QRIS
                             </span>
                           )}
                           {incStatus === 'rejected' && (
@@ -1349,6 +1642,11 @@ export default function EventFinance() {
                         <div className="text-xs text-forest-500">{income.source_name}</div>
                         {cleanDesc && (
                           <div className="text-xs text-forest-400 mt-0.5 line-clamp-1">{cleanDesc}</div>
+                        )}
+                        {incStatus === 'rejected' && income.rejection_reason && (
+                          <div className="text-xs text-red-600 mt-1 font-medium">
+                            Alasan ditolak: {income.rejection_reason}
+                          </div>
                         )}
                       </td>
                       <td className="px-5 py-3 text-xs font-medium text-forest-700 whitespace-nowrap">
@@ -1412,24 +1710,69 @@ export default function EventFinance() {
                           </span>
                         )}
                       </td>
-                      {canManageFinance && (
+                      {hasActionColumn && (
                         <td className="px-5 py-3 text-center whitespace-nowrap">
                           <div className="flex items-center justify-center gap-2">
-                            <button
-                              type="button"
-                              className="text-xs font-semibold text-blue-600 hover:text-blue-800 hover:underline"
-                              onClick={() => handleStartEditIncome(income)}
-                            >
-                              Edit
-                            </button>
-                            <span className="text-forest-200">|</span>
-                            <button
-                              type="button"
-                              className="text-xs font-semibold text-red-600 hover:text-red-800 hover:underline"
-                              onClick={() => handleDeleteIncome(income.id)}
-                            >
-                              Hapus
-                            </button>
+                            {incStatus === 'pending_verification' && canVerifyIncomes && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={verifyingId === income.id}
+                                  onClick={() => handleApproveIncome(income)}
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-600 hover:bg-emerald-700 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
+                                >
+                                  <AiOutlineCheck /> Setujui
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={verifyingId === income.id}
+                                  onClick={() => {
+                                    setRejectingIncome(income);
+                                    setRejectReasonInput('');
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded bg-red-600 hover:bg-red-700 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
+                                >
+                                  <AiOutlineClose /> Tolak
+                                </button>
+                              </>
+                            )}
+                            {showResubmit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPayInitialData({
+                                    unit_id: income.unit_id,
+                                    amount: income.amount,
+                                    category: income.category,
+                                    description: cleanDesc,
+                                    payment_method: 'bank_transfer',
+                                  });
+                                  setShowPayModal(true);
+                                }}
+                                className="inline-flex items-center gap-1 rounded bg-forest-800 hover:bg-forest-700 px-2.5 py-1 text-xs font-semibold text-gold-400"
+                              >
+                                Kirim Ulang
+                              </button>
+                            )}
+                            {canManageFinance && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="text-xs font-semibold text-blue-600 hover:text-blue-800 hover:underline"
+                                  onClick={() => handleStartEditIncome(income)}
+                                >
+                                  Edit
+                                </button>
+                                <span className="text-forest-200">|</span>
+                                <button
+                                  type="button"
+                                  className="text-xs font-semibold text-red-600 hover:text-red-800 hover:underline"
+                                  onClick={() => handleDeleteIncome(income.id)}
+                                >
+                                  Hapus
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       )}
@@ -1650,6 +1993,90 @@ export default function EventFinance() {
         item={proofPreviewState?.item || null}
         kind={proofPreviewState?.kind || 'income'}
       />
+
+      <EventPaymentModal
+        open={showPayModal}
+        onClose={() => {
+          setShowPayModal(false);
+          setPayInitialData(null);
+        }}
+        event={event}
+        houseSummary={houseSummary}
+        residentOptions={residentOptions}
+        accessibleUnitIds={accessibleUnitIds}
+        role={role}
+        assignmentRole={assignment?.assignment_role || null}
+        isReadOnly={isReadOnly}
+        profile={profile}
+        token={token}
+        qrisEnabled={qrisEnabled}
+        qrisProvider={qrisProvider}
+        initialData={payInitialData}
+        onSuccess={load}
+        onStartQris={(qrisData) => setQrisCheckoutData(qrisData)}
+      />
+
+      {qrisCheckoutData && (
+        <QrisCheckoutModal
+          data={qrisCheckoutData}
+          provider={qrisCheckoutData.provider || qrisProvider || 'doku'}
+          title={qrisCheckoutData.category ? `QRIS ${qrisCheckoutData.category.toUpperCase()}` : 'PEMBAYARAN EVENT QRIS'}
+          onConfirm={handleConfirmQrisCheckout}
+          onCancel={handleCancelQrisCheckout}
+          onClose={handleCancelQrisCheckout}
+        />
+      )}
+
+      {rejectingIncome && (
+        <Modal
+          open
+          onClose={() => {
+            setRejectingIncome(null);
+            setRejectReasonInput('');
+          }}
+          title="Tolak Bukti Pembayaran Event"
+          size="sm"
+        >
+          <form onSubmit={handleRejectIncomeSubmit} className="space-y-4">
+            <p className="text-xs text-forest-600 leading-relaxed">
+              Tolak pembayaran sebesar <strong>{formatRupiah(rejectingIncome.amount)}</strong> dari{' '}
+              <strong>{rejectingIncome.source_name}</strong>. Warga dapat melihat alasan ini dan mengirim ulang bukti transfer.
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-forest-700 mb-1">
+                Alasan Penolakan *
+              </label>
+              <textarea
+                rows={3}
+                className="pv-input w-full text-sm"
+                placeholder="Contoh: Bukti transfer buram atau nominal tidak sesuai mutasi."
+                value={rejectReasonInput}
+                onChange={(e) => setRejectReasonInput(e.target.value)}
+                required
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={Boolean(verifyingId)}
+                className="flex-1 rounded-lg bg-red-600 hover:bg-red-700 text-white py-2 text-xs font-semibold disabled:opacity-50"
+              >
+                {verifyingId ? 'Memproses...' : 'Konfirmasi Tolak'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRejectingIncome(null);
+                  setRejectReasonInput('');
+                }}
+                className="pv-btn-ghost py-2 px-4 text-xs"
+              >
+                Batal
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

@@ -107,7 +107,7 @@ export default function Header() {
     let cancelled = false;
     (async () => {
       try {
-        const data = await fetchDashboardData(session?.access_token, { role });
+        const data = await fetchDashboardData(session?.access_token, { role, profileId: profile?.id });
         if (!cancelled) {
           setPendingRegCount(data?.pendingRegistrationCount || 0);
           setPendingPayCount(data?.pendingPaymentCount || 0);
@@ -144,6 +144,8 @@ export default function Header() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const canShowVerification = canViewPaymentVerification(role, eventAccess);
+
   // Definisikan grup menu
   const navGroups = [
     {
@@ -157,18 +159,20 @@ export default function Header() {
       key: 'keuangan',
       label: 'Keuangan & IPL',
       icon: AiOutlineWallet,
-      badgeCount: isStaffRole(role) ? pendingPayCount : 0,
+      badgeCount: canShowVerification ? pendingPayCount : 0,
       activePaths: ['/payment-matrix', '/payment-verification', '/expenses', '/reports', '/events', '/incomes'],
       items: [
         { to: '/payment-matrix', label: 'Matriks Bayar', icon: AiOutlineTable, desc: 'Matriks pembayaran IPL unit' },
-        ...(canViewPaymentVerification(role)
+        ...(canShowVerification
           ? [
               {
                 to: '/payment-verification',
                 label: 'Verifikasi Bayar',
                 icon: AiOutlineCheckCircle,
                 badge: pendingPayCount,
-                desc: 'Verifikasi bukti transfer warga',
+                desc: isBendaharaOrAbove(role)
+                  ? 'Verifikasi bukti transfer IPL & Event'
+                  : 'Verifikasi bukti transfer Event Anda',
               },
             ]
           : []),

@@ -4,6 +4,11 @@
   "buildCommand": "npm --prefix client run build",
   "outputDirectory": "client/dist",
   "framework": "vite",
+  "git": {
+    "deploymentEnabled": {
+      "feat/event-self-payment": false
+    }
+  },
   "functions": {
     "api/n8n.js": {
       "maxDuration": 60

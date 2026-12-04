@@ -36,7 +36,6 @@ import {
   canViewSettings,
   canViewUsers,
   canViewLogs,
-  canViewPaymentVerification,
   canViewUserApproval,
   canViewExpenses,
   canViewEvents,
@@ -235,7 +234,7 @@ export default function App() {
                         path="/payment-verification"
                         element={
                           <Suspense fallback={<PageLoader />}>
-                            <RoleGuard canAccess={canViewPaymentVerification}>
+                            <RoleGuard canAccess={canViewEvents}>
                               <PaymentVerification />
                             </RoleGuard>
                           </Suspense>
