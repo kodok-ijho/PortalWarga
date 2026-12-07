@@ -291,7 +291,7 @@ const buildAccessResponse = node({
         "    const assignmentRole = assignment?.assignment_role || null;\n" +
         "    const st = String(event.status || 'active');\n" +
         "    const isHiddenDraftForWarga = actorRole === 'warga' && st === 'draft';\n" +
-        "    const isPublicFinance = Boolean(event.is_finance_viewable_by_warga) && (st === 'active' || st === 'completed');\n" +
+        "    const isPublicFinance = st === 'active' || (st === 'completed' && Boolean(event.is_finance_viewable_by_warga));\n" +
         "    const canView = !isHiddenDraftForWarga && (canViewAllEvents || Boolean(assignment) || isPublicFinance);\n" +
         "    const canManageFinance = canManageGeneralFinance || assignmentRole === 'event_treasurer';\n" +
         "    const canManageEvent = canManageEventGlobal;\n" +

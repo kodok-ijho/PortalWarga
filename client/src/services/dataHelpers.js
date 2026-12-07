@@ -213,18 +213,24 @@ export function canVerifyEventIncome(role, assignmentRole = null, options = {}) 
   return canDirectVerifyEventIncome(role, assignmentRole, options);
 }
 
+/**
+ * True when an event is open to residents (`warga`) for viewing & finance transparency:
+ * every active non-deleted event opens automatically, while completed events follow
+ * `is_finance_viewable_by_warga`. Draft/cancelled/archived events stay hidden.
+ */
+export function isEventOpenToWarga(event) {
+  if (!event || event.deleted_at) return false;
+  const status = String(event.status || 'active').toLowerCase();
+  if (status === 'active') return true;
+  return status === 'completed' && Boolean(event.is_finance_viewable_by_warga);
+}
+
 export function canSelfPayEvent(role, event, { assignmentRole = null, isReadOnly = false, qrisEnabled = true } = {}) {
   if (!event || event.deleted_at || event.status !== 'active') return false;
   if (isReadOnly || role === 'admin_viewer') {
     return (role === 'admin' || role === 'admin_viewer') && Boolean(qrisEnabled);
   }
-  if (role === 'admin' || role === 'bendahara' || assignmentRole) {
-    return true;
-  }
-  if (['warga', 'pengurus'].includes(role)) {
-    return Boolean(event.is_finance_viewable_by_warga);
-  }
-  return false;
+  return Boolean(assignmentRole) || PAYMENT_ROLES.includes(role);
 }
 
 export function getEventPaymentMethodAvailability(
@@ -233,9 +239,10 @@ export function getEventPaymentMethodAvailability(
   { qrisEnabled = false, isReadOnly = false } = {}
 ) {
   const isVerifier = canVerifyEventIncome(role, assignmentRole, { isReadOnly });
+  const canSubmitManual = !isReadOnly && role !== 'admin_viewer' && PAYMENT_ROLES.includes(role);
   return {
-    canCash: isVerifier,
-    canTransfer: !isReadOnly && role !== 'admin_viewer' && PAYMENT_ROLES.includes(role),
+    canCash: canSubmitManual,
+    canTransfer: canSubmitManual,
     canQris: canUseQrisPayment(role, { qrisEnabled, isReadOnly }),
     isAutoVerifiedManual: isVerifier,
   };

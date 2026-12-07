@@ -259,7 +259,7 @@ const wargaEvents = listDemoEvents({ role: 'warga', profileId: 'demo-warga' });
 assert.deepEqual(
   wargaEvents.map((e) => e.id).sort(),
   ['demo-event-a', 'demo-event-b'],
-  'Warga must see public-finance active events and not private demo-event-c'
+  'Warga must see active events and not private completed demo-event-c'
 );
 
 const wargaAccess = getDemoAccess({ role: 'warga', profileId: 'demo-warga' });
@@ -759,6 +759,24 @@ assert.equal(
   getDemoAccess({ role: 'warga', profileId: 'demo-warga' }).events.some((e) => e.event_id === draftEvent.id),
   false,
   'Warga access summary must exclude draft events'
+);
+
+const autoOpenedActiveEvent = createDemoEvent({
+  title: 'Event Aktif Otomatis Terbuka',
+  event_code: 'EVT-AUTO-ACTIVE',
+  status: 'active',
+  has_house_target: false,
+  is_finance_viewable_by_warga: false,
+});
+assert.equal(
+  listDemoEvents({ role: 'warga', profileId: 'demo-warga' }).some((e) => e.id === autoOpenedActiveEvent.id),
+  true,
+  'Every active event must automatically open to warga even without is_finance_viewable_by_warga'
+);
+assert.equal(
+  getDemoAccess({ role: 'warga', profileId: 'demo-warga' }).events.some((e) => e.event_id === autoOpenedActiveEvent.id),
+  true,
+  'Warga access summary must automatically include active events'
 );
 
 for (const relWorkflowPath of [

@@ -155,7 +155,7 @@ const canViewAll = actor.role === 'admin' || actor.role === 'bendahara';
 const assignment = assignments.find((row) => row.event_id === event.id && row.profile_id === actor.id && !row.revoked_at) || null;
 const eventStatus = String(event.status || 'active');
 const isHiddenDraftForWarga = actor.role === 'warga' && eventStatus === 'draft';
-const isPublicFinance = !event.deleted_at && Boolean(event.is_finance_viewable_by_warga) && (eventStatus === 'active' || eventStatus === 'completed');
+const isPublicFinance = !event.deleted_at && (eventStatus === 'active' || (eventStatus === 'completed' && Boolean(event.is_finance_viewable_by_warga)));
 if (isHiddenDraftForWarga || (!canViewAll && !assignment && !isPublicFinance)) return [{ json: fail(403, 'FORBIDDEN', 'Akun tidak memiliki akses ke event ini.', { event_id: event.id }) }];
 const assignmentRole = assignment?.assignment_role ?? null;
 const result = {

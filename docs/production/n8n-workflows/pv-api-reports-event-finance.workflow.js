@@ -365,7 +365,7 @@ const canManageGeneral = actor.role === 'admin' || actor.role === 'bendahara';
 const eventStatus = String(event.status || 'active');
 const isHiddenDraftForWarga = actor.role === 'warga' && eventStatus === 'draft';
 const isAssigned = myAssignments.some(a => ['event_leader', 'event_treasurer', 'coordinator_member'].includes(a.assignment_role));
-const isPublicFinance = Boolean(event.is_finance_viewable_by_warga) && (eventStatus === 'active' || eventStatus === 'completed');
+const isPublicFinance = eventStatus === 'active' || (eventStatus === 'completed' && Boolean(event.is_finance_viewable_by_warga));
 if (isHiddenDraftForWarga || (!canManageGeneral && !isAssigned && !isPublicFinance)) {
   return [{ json: failure(403, 'FORBIDDEN', 'Anda tidak berhak melihat laporan keuangan event ini.') }];
 }
@@ -385,6 +385,39 @@ const isEventTreasurer = myAssignments.some(a => a.assignment_role === 'event_tr
 const canVerifyIncomes = canManageGeneral || isEventTreasurer;
 const canSelfPay = eventStatus === 'active' && (canManageGeneral || isAssigned || isPublicFinance);
 
+const units = $items('Fetch Units', 0, 0).map(i => i.json || {}).filter(u => u.id && u.id !== 5 && u.block !== 'Z_DEMO' && !String(u.unit_number || '').includes('DEMO_HIDDEN'));
+const profiles = $items('Fetch Approved Profiles', 0, 0).map(i => i.json || {}).filter(p => p.id);
+const targetRows = $items('Fetch Event Unit Targets', 0, 0).map(i => i.json || {}).filter(t => t.id && t.unit_id != null);
+
+let actorProfile = {};
+try { actorProfile = $items('Fetch Actor Profile', 0, 0)?.[0]?.json ?? {}; } catch (e) {}
+const actorId = actorProfile.id || actor.id || null;
+const actorEmail = String(actorProfile.email || actor.email || '').trim().toLowerCase();
+const accessibleUnitIdSet = new Set();
+if (actorProfile.unit_id != null && actorProfile.unit_id !== '') {
+  const uid = Number(actorProfile.unit_id);
+  if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
+}
+for (const u of units) {
+  if (!u || !u.id) continue;
+  if (actorId && u.owner_id && String(u.owner_id) === String(actorId)) {
+    accessibleUnitIdSet.add(Number(u.id));
+  }
+}
+for (const p of profiles) {
+  if (!p || p.unit_id == null || p.unit_id === '') continue;
+  if (p.approval_status === 'rejected') continue;
+  const isActiveResident = p.is_active !== false;
+  const isOwnerRole = String(p.occupancy_status || '').startsWith('owner_');
+  if (!isActiveResident && !isOwnerRole) continue;
+  const pEmail = String(p.email || '').trim().toLowerCase();
+  if ((actorId && String(p.id) === String(actorId)) || (actorEmail && pEmail === actorEmail)) {
+    const uid = Number(p.unit_id);
+    if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
+  }
+}
+const accessibleUnitIds = Array.from(accessibleUnitIdSet);
+
 const incomesRaw = dedupeById($items('Fetch Incomes', 0, 0).map(i => i.json || {})).filter(i => !i.deleted_at);
 const incomes = incomesRaw
   .map(i => {
@@ -394,18 +427,19 @@ const incomes = incomesRaw
   })
   .filter(i => {
     const isOwn = i.recorded_by && String(i.recorded_by) === String(actor.id);
-    if (['pending_qris', 'cancelled', 'expired', 'failed'].includes(i.status)) {
-      return isOwn || canVerifyIncomes;
+    const isOwnUnit = i.unit_id != null && accessibleUnitIdSet.has(Number(i.unit_id));
+    if (['cancelled', 'expired', 'failed'].includes(i.status)) {
+      return false;
+    }
+    if (i.status === 'pending_qris') {
+      return isOwn || isOwnUnit;
     }
     if (i.status === 'rejected') {
-      return isOwn || canVerifyIncomes || isAssigned;
+      return isOwn || isOwnUnit || canVerifyIncomes || isAssigned;
     }
     return true;
   });
 const expenses = dedupeById($items('Fetch Expenses', 0, 0).map(i => i.json || {})).filter(e => !e.deleted_at);
-const units = $items('Fetch Units', 0, 0).map(i => i.json || {}).filter(u => u.id && u.id !== 5 && u.block !== 'Z_DEMO' && !String(u.unit_number || '').includes('DEMO_HIDDEN'));
-const profiles = $items('Fetch Approved Profiles', 0, 0).map(i => i.json || {}).filter(p => p.id);
-const targetRows = $items('Fetch Event Unit Targets', 0, 0).map(i => i.json || {}).filter(t => t.id && t.unit_id != null);
 
 const profileMap = new Map(profiles.map(p => [p.id, p]));
 const leaderAssign = allAssignments.find(a => a.assignment_role === 'event_leader');
@@ -584,34 +618,6 @@ const filteredExpenses = expenses.filter(e => {
   return true;
 });
 
-let actorProfile = {};
-try { actorProfile = $items('Fetch Actor Profile', 0, 0)?.[0]?.json ?? {}; } catch (e) {}
-const actorId = actorProfile.id || actor.id || null;
-const actorEmail = String(actorProfile.email || actor.email || '').trim().toLowerCase();
-const accessibleUnitIdSet = new Set();
-if (actorProfile.unit_id != null && actorProfile.unit_id !== '') {
-  const uid = Number(actorProfile.unit_id);
-  if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
-}
-for (const u of units) {
-  if (!u || !u.id) continue;
-  if (actorId && u.owner_id && String(u.owner_id) === String(actorId)) {
-    accessibleUnitIdSet.add(Number(u.id));
-  }
-}
-for (const p of profiles) {
-  if (!p || p.unit_id == null || p.unit_id === '') continue;
-  if (p.approval_status === 'rejected') continue;
-  const isActiveResident = p.is_active !== false;
-  const isOwnerRole = String(p.occupancy_status || '').startsWith('owner_');
-  if (!isActiveResident && !isOwnerRole) continue;
-  const pEmail = String(p.email || '').trim().toLowerCase();
-  if ((actorId && String(p.id) === String(actorId)) || (actorEmail && pEmail === actorEmail)) {
-    const uid = Number(p.unit_id);
-    if (Number.isFinite(uid)) accessibleUnitIdSet.add(uid);
-  }
-}
-const accessibleUnitIds = Array.from(accessibleUnitIdSet);
 const canDownloadAllReceipts = ['pengurus', 'bendahara', 'admin', 'admin_viewer'].includes(actor.role) || isAssigned;
 
 const verifiedIncomes = filteredIncomes.filter(i => i.status === 'verified');

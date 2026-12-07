@@ -280,7 +280,8 @@ const buildEventList = node({
         "const canManageMaster = actorRole === 'admin' || actorRole === 'bendahara';\n" +
         "function isEventOpenToWarga(event) {\n" +
         "  const st = String(event?.status || 'active');\n" +
-        "  return !event?.deleted_at && Boolean(event?.is_finance_viewable_by_warga) && (st === 'active' || st === 'completed');\n" +
+        "  if (event?.deleted_at) return false;\n" +
+        "  return st === 'active' || (st === 'completed' && Boolean(event?.is_finance_viewable_by_warga));\n" +
         "}\n" +
         "function normalizeEvent(event) {\n" +
         "  const id = event.id;\n" +

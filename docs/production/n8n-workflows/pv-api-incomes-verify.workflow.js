@@ -255,6 +255,7 @@ if (currentStatus !== 'pending_verification') {
   return [{ json: fail(409, 'INVALID_STATUS', 'Status transaksi sedang tidak menunggu verifikasi.', { current_status: currentStatus }) }];
 }
 const isApprove = ctx.decision === 'approve';
+const cleanDescription = String(income.description || '').replace(/\\[STATUS:[^\\]]+\\]\\s*/g, '').replace(/\\[REASON:[^\\]]+\\]\\s*/g, '').trim() || null;
 const update = {
   status: isApprove ? 'verified' : 'rejected',
   verified_by: ctx.actor.id,
@@ -262,6 +263,7 @@ const update = {
   paid_at: isApprove ? (income.paid_at || now) : income.paid_at || null,
   verification_note: isApprove ? (ctx.note || 'Diverifikasi manual') : (ctx.note || null),
   rejection_reason: isApprove ? null : ctx.reason,
+  description: cleanDescription,
 };
 return [{ json: { ready: true, income_id: income.id, decision: ctx.decision, update, actor: ctx.actor, request_id: ctx.request_id, before: income } }];`,
     },
@@ -310,6 +312,7 @@ const updateIncome = node({
           { fieldId: 'paid_at', fieldValue: expr('{{ $json.update.paid_at }}') },
           { fieldId: 'verification_note', fieldValue: expr('{{ $json.update.verification_note }}') },
           { fieldId: 'rejection_reason', fieldValue: expr('{{ $json.update.rejection_reason }}') },
+          { fieldId: 'description', fieldValue: expr('{{ $json.update.description }}') },
         ],
       },
     },

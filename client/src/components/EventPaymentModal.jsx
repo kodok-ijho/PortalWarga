@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AiOutlinePaperClip, AiOutlineCheckCircle, AiOutlineClockCircle } from 'react-icons/ai';
+import {
+  AiOutlinePaperClip,
+  AiOutlineCheckCircle,
+  AiOutlineClockCircle,
+  AiOutlineCopy,
+} from 'react-icons/ai';
 import Modal from './Modal';
 import { useToast } from '../hooks/useToast';
 import {
@@ -12,6 +17,7 @@ import {
   createNonIplQrisPayment,
   QRIS_FEE_RATE,
 } from '../services/dataService';
+import { EVENT_BANK_TRANSFER_ACCOUNT } from '../services/eventFinanceHelpers';
 import { compressImage } from '../utils/imageCompressor';
 
 const ACCEPTED_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
@@ -144,7 +150,16 @@ export default function EventPaymentModal({
   const qrisTotal = numericAmount + qrisFee;
 
   const isProofRequired =
-    method === 'bank_transfer' && !availability.isAutoVerifiedManual;
+    ['bank_transfer', 'cash'].includes(method) && !availability.isAutoVerifiedManual;
+
+  const handleCopyAccountNumber = async () => {
+    try {
+      await navigator.clipboard?.writeText(EVENT_BANK_TRANSFER_ACCOUNT.accountNumber);
+      toast.success('Nomor rekening event berhasil disalin.');
+    } catch {
+      toast.info(`No. Rekening: ${EVENT_BANK_TRANSFER_ACCOUNT.accountNumber}`);
+    }
+  };
 
   const handleFileChange = async (e) => {
     setUploadError('');
@@ -231,7 +246,11 @@ export default function EventPaymentModal({
       return;
     }
     if (isProofRequired && !receiptFile) {
-      setUploadError('Bukti transfer (foto JPG/PNG) wajib diunggah.');
+      setUploadError(
+        method === 'cash'
+          ? 'Bukti penyerahan uang tunai (foto JPG/PNG) wajib diunggah.'
+          : 'Bukti transfer (foto JPG/PNG) wajib diunggah.'
+      );
       return;
     }
 
@@ -291,7 +310,9 @@ export default function EventPaymentModal({
         toast.success('Pembayaran event berhasil dicatat dan langsung terverifikasi.');
       } else {
         toast.success(
-          'Bukti transfer berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.'
+          method === 'cash'
+            ? 'Laporan pembayaran tunai berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.'
+            : 'Bukti transfer berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.'
         );
       }
       onClose?.();
@@ -499,6 +520,40 @@ export default function EventPaymentModal({
           />
         </div>
 
+        {/* Rekening Tujuan Transfer Event */}
+        {method === 'bank_transfer' && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50/80 p-3.5 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-blue-950">🏦 Rekening Patungan / Event</span>
+              <span className="text-[11px] font-semibold bg-white px-2 py-0.5 rounded border border-blue-200 text-blue-800">
+                {EVENT_BANK_TRANSFER_ACCOUNT.bankName}
+              </span>
+            </div>
+            <div className="rounded-lg bg-white border border-blue-200 p-2.5 flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-[11px] text-forest-500">Nomor Rekening</p>
+                <p className="text-sm font-mono font-bold text-forest-900 tracking-wide">
+                  {EVENT_BANK_TRANSFER_ACCOUNT.accountNumber}
+                </p>
+                <p className="text-xs font-medium text-forest-700">
+                  a/n {EVENT_BANK_TRANSFER_ACCOUNT.accountHolder}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyAccountNumber}
+                className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-2.5 py-1.5 text-[11px] font-semibold shrink-0 transition-colors"
+              >
+                <AiOutlineCopy size={14} />
+                <span>Salin</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-blue-900 leading-relaxed">
+              Rekening ini khusus untuk pembayaran event / patungan (berbeda dengan rekening IPL).
+            </p>
+          </div>
+        )}
+
         {/* Detail QRIS + Biaya 0.75% */}
         {method === 'qris' && (
           <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs space-y-2">
@@ -530,7 +585,7 @@ export default function EventPaymentModal({
           </div>
         )}
 
-        {/* Upload Bukti Transfer (untuk non-QRIS) */}
+        {/* Upload Bukti Pembayaran (untuk Transfer Bank & Tunai) */}
         {method !== 'qris' && (
           <div className="space-y-2">
             <div
@@ -551,7 +606,15 @@ export default function EventPaymentModal({
                 <>
                   <AiOutlineClockCircle className="text-base shrink-0 mt-0.5" />
                   <p>
-                    <strong>Perlu Verifikasi:</strong> Bukti transfer Anda akan diperiksa oleh <strong>Bendahara Event</strong>, <strong>Bendahara Perumahan</strong>, atau <strong>Admin</strong> sebelum masuk ke rekap lunas.
+                    {method === 'cash' ? (
+                      <>
+                        <strong>Perlu Verifikasi (Tunai):</strong> Unggah foto bukti penyerahan uang tunai / tanda terima ke pengurus atau panitia. Laporan akan diperiksa oleh <strong>Bendahara Event</strong>, <strong>Bendahara Perumahan</strong>, atau <strong>Admin</strong> sebelum masuk ke rekap lunas.
+                      </>
+                    ) : (
+                      <>
+                        <strong>Perlu Verifikasi (Transfer Bank):</strong> Setelah transfer ke {EVENT_BANK_TRANSFER_ACCOUNT.shortBankName} {EVENT_BANK_TRANSFER_ACCOUNT.accountNumber} a/n {EVENT_BANK_TRANSFER_ACCOUNT.accountHolder}, unggah bukti transfer untuk diperiksa oleh <strong>Bendahara Event</strong>, <strong>Bendahara Perumahan</strong>, atau <strong>Admin</strong>.
+                      </>
+                    )}
                   </p>
                 </>
               )}
@@ -559,7 +622,7 @@ export default function EventPaymentModal({
 
             <div>
               <label className="block text-xs font-semibold text-forest-700 mb-1">
-                {method === 'bank_transfer' ? 'Bukti Transfer' : 'Bukti / Tanda Terima'}{' '}
+                {method === 'bank_transfer' ? 'Bukti Transfer' : 'Bukti Penyerahan Uang Tunai'}{' '}
                 {isProofRequired ? (
                   <span className="text-red-600">* (wajib JPG/PNG)</span>
                 ) : (
@@ -574,9 +637,11 @@ export default function EventPaymentModal({
                 <AiOutlinePaperClip size={18} className="text-forest-400 shrink-0" />
                 <span className="text-xs text-forest-700 flex-1 truncate">
                   {isCompressing
-                    ? 'Mengompresi gambar bukti transfer...'
+                    ? 'Mengompresi gambar bukti pembayaran...'
                     : receiptFile
                     ? `📎 ${receiptFile.name} (${(receiptFile.size / 1024).toFixed(0)} KB)`
+                    : method === 'cash'
+                    ? 'Pilih foto bukti penyerahan tunai (JPG/PNG)'
                     : 'Pilih foto / screenshot bukti transfer (JPG/PNG)'}
                 </span>
                 <input
@@ -622,7 +687,11 @@ export default function EventPaymentModal({
           <textarea
             rows={2}
             className="pv-input w-full text-sm"
-            placeholder="Contoh: Transfer dari rekening BCA a/n ..."
+            placeholder={
+              method === 'cash'
+                ? 'Contoh: Tunai diserahkan kepada pengurus/panitia a/n ...'
+                : 'Contoh: Transfer dari rekening BCA a/n ...'
+            }
             value={description}
             onChange={(e) => setDescription(e.target.value)}
           />
@@ -641,6 +710,8 @@ export default function EventPaymentModal({
               ? `💳 Bayar QRIS (${numericAmount > 0 ? formatRupiah(qrisTotal) : 'Rp 0'})`
               : availability.isAutoVerifiedManual
               ? 'Simpan & Verifikasi Otomatis'
+              : method === 'cash'
+              ? 'Kirim Bukti Tunai'
               : 'Kirim Bukti Transfer'}
           </button>
           <button

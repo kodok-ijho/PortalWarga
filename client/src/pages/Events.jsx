@@ -25,6 +25,7 @@ import {
   formatDateTime,
   formatRupiah,
   hasMinRole,
+  isEventOpenToWarga,
 } from '../services/dataHelpers';
 
 const EMPTY_FORM = {
@@ -406,10 +407,10 @@ export default function Events() {
               />
               <div>
                 <span className="text-sm font-semibold text-forest-900 block">
-                  Buka Laporan Keuangan Berjalan ke Seluruh Warga
+                  Buka Laporan Keuangan Setelah Event Selesai
                 </span>
                 <span className="text-xs text-forest-500">
-                  Jika aktif dan status event <strong>Aktif</strong> atau <strong>Selesai</strong>, seluruh warga memperoleh menu untuk melihat rekap pemasukan per rumah, pengeluaran, dan bukti transaksi secara read-only.
+                  Event berstatus <strong>Aktif</strong> otomatis terbuka untuk warga (laporan berjalan &amp; pembayaran mandiri). Centang opsi ini agar laporan tetap terlihat oleh warga setelah status diubah ke <strong>Selesai</strong>.
                 </span>
               </div>
             </label>
@@ -534,7 +535,7 @@ export default function Events() {
                     )}
 
                     {showCommitteeInfo && (
-                      event.is_finance_viewable_by_warga ? (
+                      isEventOpenToWarga(event) ? (
                         <span className="px-2.5 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold">
                           🌐 Terbuka ke Warga
                         </span>

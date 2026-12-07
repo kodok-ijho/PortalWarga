@@ -263,7 +263,7 @@ const fetchUnits = node({
   version: 1,
   config: {
     name: 'Fetch Units',
-    position: [2660, 300],
+    position: [2660, 260],
     alwaysOutputData: true,
     executeOnce: true,
     parameters: {
@@ -276,6 +276,32 @@ const fetchUnits = node({
     credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
   },
   output: [{ id: 1, block: 'A', unit_number: '01', owner_id: null }],
+});
+
+const fetchApprovedProfiles = node({
+  type: 'n8n-nodes-base.supabase',
+  version: 1,
+  config: {
+    name: 'Fetch Approved Profiles',
+    position: [2660, 380],
+    alwaysOutputData: true,
+    executeOnce: true,
+    parameters: {
+      resource: 'row',
+      operation: 'getAll',
+      tableId: 'profiles',
+      returnAll: true,
+      filterType: 'manual',
+      matchType: 'allFilters',
+      filters: {
+        conditions: [
+          { keyName: 'approval_status', condition: 'eq', keyValue: 'approved' },
+        ],
+      },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+  output: [{ id: '00000000-0000-4000-8000-000000000001', email: 'warga@example.invalid', unit_id: 1, occupancy_status: 'owner_occupied', is_active: true, approval_status: 'approved' }],
 });
 
 const validatePayload = node({
@@ -299,6 +325,7 @@ const validatePayload = node({
         "const events = $items('Fetch Event Data', 0, 0).map((item) => item.json || {}).filter(e => e.id);\n" +
         "const assignments = $items('Fetch Assignments', 0, 0).map((item) => item.json || {}).filter(a => a.id && !a.revoked_at);\n" +
         "const units = $items('Fetch Units', 0, 0).map((item) => item.json || {}).filter(u => u.id && u.id !== 5 && u.block !== 'Z_DEMO' && !String(u.unit_number || '').includes('DEMO_HIDDEN'));\n" +
+        "const profiles = $items('Fetch Approved Profiles', 0, 0).map((item) => item.json || {}).filter(p => p.id);\n" +
         "function failure(statusCode, code, message, details = {}) {\n" +
         "  return { isValid: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: requestId, timestamp: now } } };\n" +
         "}\n" +
@@ -340,11 +367,8 @@ const validatePayload = node({
         "    if (targetEvent.status !== 'active') {\n" +
         "      return [{ json: failure(400, 'INVALID_STATUS', 'Pembayaran mandiri warga hanya dibuka untuk event berstatus active.') }];\n" +
         "    }\n" +
-        "    if (!targetEvent.is_finance_viewable_by_warga && !isCommitteeMember) {\n" +
-        "      return [{ json: failure(403, 'FORBIDDEN', 'Event ini belum dibuka untuk pelaporan/pembayaran mandiri warga.') }];\n" +
-        "    }\n" +
-        "    if (paymentMethod !== 'bank_transfer') {\n" +
-        "      return [{ json: failure(403, 'FORBIDDEN', 'Pelaporan mandiri oleh warga/non-verifier hanya mendukung Transfer Bank (atau gunakan QRIS).') }];\n" +
+        "    if (!['bank_transfer', 'cash'].includes(paymentMethod)) {\n" +
+        "      return [{ json: failure(403, 'FORBIDDEN', 'Pelaporan mandiri hanya mendukung metode Transfer Bank, Tunai (dengan bukti serah terima), atau QRIS.') }];\n" +
         "    }\n" +
         "  }\n" +
         "} else {\n" +
@@ -358,10 +382,23 @@ const validatePayload = node({
         "  if (!Number.isInteger(n) || n <= 0) return [{ json: failure(400, 'VALIDATION_ERROR', 'unit_id tidak valid.') }];\n" +
         "  parsedUnitId = n;\n" +
         "}\n" +
+        "const actorEmail = String(actor.email || '').trim().toLowerCase();\n" +
         "const accessibleUnitIds = new Set();\n" +
         "if (actor.unit_id != null) accessibleUnitIds.add(Number(actor.unit_id));\n" +
         "for (const u of units) {\n" +
         "  if (u.owner_id && String(u.owner_id) === String(actor.id)) accessibleUnitIds.add(Number(u.id));\n" +
+        "}\n" +
+        "for (const p of profiles) {\n" +
+        "  if (!p || p.unit_id == null || p.unit_id === '') continue;\n" +
+        "  if (p.approval_status === 'rejected') continue;\n" +
+        "  const isActiveResident = p.is_active !== false;\n" +
+        "  const isOwnerRole = String(p.occupancy_status || '').startsWith('owner_');\n" +
+        "  if (!isActiveResident && !isOwnerRole) continue;\n" +
+        "  const pEmail = String(p.email || '').trim().toLowerCase();\n" +
+        "  if ((actor.id && String(p.id) === String(actor.id)) || (actorEmail && pEmail === actorEmail)) {\n" +
+        "    const uid = Number(p.unit_id);\n" +
+        "    if (Number.isFinite(uid)) accessibleUnitIds.add(uid);\n" +
+        "  }\n" +
         "}\n" +
         "let sourceName = String(payload.source_name || '').trim();\n" +
         "if (scope === 'event' && !isDirectVerifier && !isCommitteeMember) {\n" +
@@ -381,8 +418,8 @@ const validatePayload = node({
         "if (!sourceName) {\n" +
         "  return [{ json: failure(400, 'VALIDATION_ERROR', 'Sumber / nama pembayar wajib diisi.') }];\n" +
         "}\n" +
-        "if (!isDirectVerifier && paymentMethod === 'bank_transfer' && !hasBinaryFile && !payload.receipt_file_url && !payload.receipt_url) {\n" +
-        "  return [{ json: failure(400, 'PROOF_REQUIRED', 'Bukti transfer (foto JPG/PNG) wajib diunggah untuk pembayaran Transfer Bank.') }];\n" +
+        "if (!isDirectVerifier && ['bank_transfer', 'cash'].includes(paymentMethod) && !hasBinaryFile && !payload.receipt_file_url && !payload.receipt_url) {\n" +
+        "  return [{ json: failure(400, 'PROOF_REQUIRED', paymentMethod === 'cash' ? 'Bukti penyerahan uang tunai (foto JPG/PNG) wajib diunggah.' : 'Bukti transfer (foto JPG/PNG) wajib diunggah untuk pembayaran Transfer Bank.') }];\n" +
         "}\n" +
         "if (hasBinaryFile) {\n" +
         "  const mime = String(uploadedBinary.mimeType || '').toLowerCase();\n" +
@@ -514,9 +551,13 @@ const mergeUploadMetadata = node({
       jsCode:
         "const ctx = $items('Validate Payload', 0, 0)?.[0] ?? {};\n" +
         "const base = ctx.json ?? {};\n" +
+        "const now = new Date().toISOString();\n" +
         "const drive = $items('Upload Event Proof to Drive', 0, 0)?.[0]?.json ?? {};\n" +
         "const bin = ctx.binary?.data ?? {};\n" +
         "const fileId = drive.id || null;\n" +
+        "if (base.hasBinaryFile && !fileId) {\n" +
+        "  return [{ json: { isValid: false, statusCode: 502, response: { ok: false, data: null, error: { code: 'DRIVE_UPLOAD_FAILED', message: 'Gagal mengunggah bukti pembayaran ke Google Drive. Silakan coba beberapa saat lagi.', details: {} }, meta: { request_id: base.request_id, timestamp: now } } } }];\n" +
+        "}\n" +
         "const fileUrl = drive.webViewLink || (fileId ? `https://drive.google.com/file/d/${fileId}/view` : base.insertRow.receipt_file_url);\n" +
         "const insertRow = {\n" +
         "  ...base.insertRow,\n" +
@@ -527,9 +568,25 @@ const mergeUploadMetadata = node({
         "  receipt_file_mime_type: drive.mimeType || bin.mimeType || base.insertRow.receipt_file_mime_type,\n" +
         "  receipt_file_size: Number(drive.size || bin.fileSize || base.insertRow.receipt_file_size || 0) || null,\n" +
         "};\n" +
-        "return [{ json: { ...base, insertRow } }];",
+        "return [{ json: { ...base, isValid: true, insertRow } }];",
     },
   },
+});
+
+const driveUploadOk = ifElse({
+  version: 2.3,
+  config: {
+    name: 'Drive Upload Ok?',
+    position: [4400, -140],
+    parameters: {
+      conditions: {
+        options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 },
+        conditions: [{ leftValue: expr('{{ $json.isValid }}'), operator: { type: 'boolean', operation: 'true' }, rightValue: true }],
+        combinator: 'and',
+      },
+    },
+  },
+  output: [{ isValid: true }],
 });
 
 const insertIncome = node({
@@ -698,7 +755,7 @@ export default workflow('pv-api-incomes-create', 'PV API - Incomes Create')
   .add(incomesCreateWebhook)
   .to(extractBearerToken)
   .to(tokenPresent
-    .onTrue(verifyAppJwt.to(validateAppClaims).to(claimsValid.onTrue(fetchActorProfile.to(authorizeActor).to(actorAuthorized.onTrue(fetchEventData.to(fetchAssignments.to(fetchUnits.to(validatePayload.to(payloadValid.onTrue(hasUploadFile.onTrue(uploadReceiptToDrive.to(shareReceiptPublic).to(mergeUploadMetadata).to(insertIncome)).onFalse(insertIncome)).onFalse(respondValidationError))))).onFalse(respondForbidden))).onFalse(respondClaimError)))
+    .onTrue(verifyAppJwt.to(validateAppClaims).to(claimsValid.onTrue(fetchActorProfile.to(authorizeActor).to(actorAuthorized.onTrue(fetchEventData.to(fetchAssignments.to(fetchUnits.to(fetchApprovedProfiles.to(validatePayload.to(payloadValid.onTrue(hasUploadFile.onTrue(uploadReceiptToDrive.to(shareReceiptPublic).to(mergeUploadMetadata).to(driveUploadOk.onTrue(insertIncome).onFalse(respondValidationError))).onFalse(insertIncome)).onFalse(respondValidationError))))))).onFalse(respondForbidden))).onFalse(respondClaimError)))
     .onFalse(respondAuthError))
   .connect(insertIncome, auditLog)
   .connect(auditLog, buildResponse)

@@ -9,6 +9,16 @@
 
 import { canDownloadAllEventReceipts } from './dataHelpers.js';
 
+/**
+ * Official event/patungan bank transfer destination (distinct from the IPL account).
+ */
+export const EVENT_BANK_TRANSFER_ACCOUNT = Object.freeze({
+  bankName: 'Bank BCA',
+  shortBankName: 'BCA',
+  accountNumber: '1673206291',
+  accountHolder: 'Dhani Yudhiantoro',
+});
+
 const unitCollator = new Intl.Collator('id-ID', {
   numeric: true,
   sensitivity: 'base',

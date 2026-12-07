@@ -13,7 +13,7 @@ import {
   fetchEventFinanceReport,
   fetchMyEventAccess,
   fetchEventMembers,
-  fetchSettings,
+  fetchQrisSettings,
   createNonIplIncome,
   updateNonIplIncome,
   deleteNonIplIncome,
@@ -38,12 +38,14 @@ import {
   formatDate,
   formatRupiah,
   getQrisProviderLabel,
+  isEventOpenToWarga,
 } from '../services/dataHelpers';
 import {
   buildEventHouseSummary,
   buildHouseIncomeReceiptMap,
   buildNormalizedUnits,
   dedupeRecordsById,
+  EVENT_BANK_TRANSFER_ACCOUNT,
   getAccessibleUnitIdsForUser,
   parseIncomeVerificationStatus,
   stripStatusTags,
@@ -153,6 +155,8 @@ export default function EventFinance() {
   const [rejectingIncome, setRejectingIncome] = useState(null);
   const [rejectReasonInput, setRejectReasonInput] = useState('');
   const [verifyingId, setVerifyingId] = useState(null);
+  const [cancellingId, setCancellingId] = useState(null);
+  const [checkingQrisId, setCheckingQrisId] = useState(null);
 
   const [showIncomeForm, setShowIncomeForm] = useState(false);
   const [showExpenseForm, setShowExpenseForm] = useState(false);
@@ -189,7 +193,7 @@ export default function EventFinance() {
         fetchMyEventAccess(token, { role, profileId: profile?.id }),
         fetchUnits(token).catch(() => []),
         fetchResidents(token).catch(() => []),
-        fetchSettings(token).catch(() => null),
+        fetchQrisSettings(token).catch(() => null),
       ]);
       setEvent(eventData);
       setReport(reportData);
@@ -252,9 +256,7 @@ export default function EventFinance() {
   }, [residents, units, houseSummaryNameByUnitId]);
 
   const assignment = (access?.events || []).find((item) => item.event_id === eventId);
-  const isPublicFinanceView =
-    Boolean(event?.is_finance_viewable_by_warga)
-    && (event?.status === 'active' || event?.status === 'completed');
+  const isPublicFinanceView = isEventOpenToWarga(event);
   const isHiddenDraftForWarga = role === 'warga' && String(event?.status || 'active') === 'draft';
   const canView =
     !isHiddenDraftForWarga && (
@@ -685,6 +687,59 @@ export default function EventFinance() {
     await load();
   };
 
+  const handleCancelIncome = async (income) => {
+    if (!income?.id || cancellingId) return;
+    const st = parseIncomeVerificationStatus(income);
+    const confirmMsg =
+      st === 'pending_qris'
+        ? 'Batalkan tagihan QRIS yang sedang menunggu pembayaran ini?'
+        : st === 'rejected'
+        ? 'Hapus / batalkan pengajuan pembayaran yang ditolak ini dari daftar?'
+        : 'Batalkan pengajuan pembayaran yang masih menunggu verifikasi ini?';
+    if (!window.confirm(confirmMsg)) return;
+    setCancellingId(income.id);
+    try {
+      await cancelEventQrisPayment(token, {
+        parent_order_id: income.qris_order_id || null,
+        income_id: income.id,
+      });
+      toast.success('Pengajuan pembayaran berhasil dibatalkan.');
+      await load();
+    } catch (error) {
+      toast.error(error?.message || 'Gagal membatalkan pembayaran event.');
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
+  const handleCheckPendingQrisRow = async (income) => {
+    const orderId = income?.qris_order_id || income?.reference_number;
+    if (!orderId || checkingQrisId) return;
+    setCheckingQrisId(income.id);
+    try {
+      const verification = await verifyQrisPayment(token, {
+        parent_order_id: orderId,
+        provider: income.qris_provider || qrisProvider || 'doku',
+      });
+      const txStatus = String(verification?.transaction_status || '').toLowerCase();
+      const fraudStatus = String(verification?.fraud_status || '').toLowerCase();
+      if (txStatus === 'settlement' || (txStatus === 'capture' && fraudStatus === 'accept')) {
+        toast.success('Pembayaran QRIS terverifikasi otomatis oleh sistem!');
+      } else if (txStatus === 'pending') {
+        toast.info('Pembayaran QRIS masih menunggu penyelesaian.');
+      } else if (['expire', 'cancel', 'deny', 'failure'].includes(txStatus)) {
+        toast.warning('Transaksi QRIS sudah kedaluwarsa atau dibatalkan.');
+      } else {
+        toast.info('Status pembayaran QRIS sudah diperbarui.');
+      }
+      await load();
+    } catch (error) {
+      toast.error(error?.message || 'Gagal memeriksa status QRIS.');
+    } finally {
+      setCheckingQrisId(null);
+    }
+  };
+
   const handleDeleteIncome = async (id) => {
     if (!canManageFinance) return;
     if (!window.confirm('Hapus pemasukan event ini? Transaksi yang dihapus tidak akan dihitung dalam laporan keuangan.')) return;
@@ -757,11 +812,37 @@ export default function EventFinance() {
     }
   };
 
-  // All non-deleted incomes (deduplicated defensively by id)
-  const allIncomes = useMemo(
-    () => dedupeRecordsById((report?.incomes || []).filter((i) => !i.deleted_at)),
-    [report?.incomes]
+  const accessibleUnitIds = useMemo(
+    () =>
+      getAccessibleUnitIdsForUser({
+        profile,
+        user,
+        units,
+        residents,
+        report,
+      }),
+    [profile, user, units, residents, report]
   );
+
+  // All visible non-deleted incomes (scoped defense-in-depth matching backend visibility)
+  const allIncomes = useMemo(() => {
+    const raw = dedupeRecordsById((report?.incomes || []).filter((i) => !i.deleted_at));
+    const isCommitteeOrStaff =
+      role === 'admin' ||
+      role === 'bendahara' ||
+      role === 'admin_viewer' ||
+      Boolean(assignment?.is_assigned || assignment?.assignment_role);
+    return raw.filter((inc) => {
+      const st = parseIncomeVerificationStatus(inc);
+      if (['cancelled', 'expired', 'failed'].includes(st)) return false;
+      const isOwnOrUnit =
+        (inc.recorded_by && profile?.id && String(inc.recorded_by) === String(profile.id)) ||
+        (inc.unit_id != null && accessibleUnitIds.has(Number(inc.unit_id)));
+      if (st === 'pending_qris') return isOwnOrUnit;
+      if (st === 'rejected') return isOwnOrUnit || isCommitteeOrStaff;
+      return true;
+    });
+  }, [report?.incomes, role, assignment?.is_assigned, assignment?.assignment_role, profile?.id, accessibleUnitIds]);
 
   const houseSummary = useMemo(() => {
     if (report?.houseSummary && Array.isArray(report.houseSummary.rows)) {
@@ -786,18 +867,6 @@ export default function EventFinance() {
         event: report?.event || event,
       }),
     [allIncomes, units, residents, houseSummary, report?.event, event]
-  );
-
-  const accessibleUnitIds = useMemo(
-    () =>
-      getAccessibleUnitIdsForUser({
-        profile,
-        user,
-        units,
-        residents,
-        report,
-      }),
-    [profile, user, units, residents, report]
   );
 
   const canDownloadAllReceipts = useMemo(
@@ -887,12 +956,28 @@ export default function EventFinance() {
   const filteredNet = filteredTotalIncome - filteredTotalExpense;
 
   const myHouseRows = (houseSummary.rows || []).filter((r) => accessibleUnitIds.has(Number(r.unit_id)));
+  const isOwnSubmittedOrUnitIncome = (inc) =>
+    (inc.recorded_by && profile?.id && String(inc.recorded_by) === String(profile.id)) ||
+    (inc.unit_id != null && accessibleUnitIds.has(Number(inc.unit_id)));
   const isOwnRejectedIncome = (inc) =>
-    parseIncomeVerificationStatus(inc) === 'rejected' &&
-    ((inc.recorded_by && profile?.id && String(inc.recorded_by) === String(profile.id)) ||
-      (inc.unit_id != null && accessibleUnitIds.has(Number(inc.unit_id))));
+    parseIncomeVerificationStatus(inc) === 'rejected' && isOwnSubmittedOrUnitIncome(inc);
+  const canCancelIncome = (inc) => {
+    if (isReadOnly || role === 'admin_viewer') return false;
+    const st = parseIncomeVerificationStatus(inc);
+    if (!['pending_qris', 'pending_verification', 'rejected'].includes(st)) return false;
+    if (st === 'pending_qris') return isOwnSubmittedOrUnitIncome(inc) || canManageFinance;
+    return isOwnSubmittedOrUnitIncome(inc);
+  };
+  const canCheckPendingQris = (inc) =>
+    !isReadOnly &&
+    role !== 'admin_viewer' &&
+    parseIncomeVerificationStatus(inc) === 'pending_qris' &&
+    Boolean(inc.qris_order_id || inc.reference_number) &&
+    (isOwnSubmittedOrUnitIncome(inc) || canManageFinance);
   const hasActionColumn =
-    canManageFinance || canVerifyIncomes || incomes.some(isOwnRejectedIncome);
+    canManageFinance ||
+    canVerifyIncomes ||
+    incomes.some((inc) => isOwnRejectedIncome(inc) || canCancelIncome(inc) || canCheckPendingQris(inc));
 
   const handleExportCSV = () => {
     const rows = [
@@ -971,7 +1056,7 @@ export default function EventFinance() {
                 📊 Tanpa Target per Rumah
               </span>
             )}
-            {event.is_finance_viewable_by_warga && (
+            {isPublicFinanceView && (
               <span className="rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-semibold text-emerald-700">
                 🌐 Terbuka ke Warga
               </span>
@@ -1493,6 +1578,14 @@ export default function EventFinance() {
               </select>
             </div>
 
+            {incomeForm.payment_method === 'bank_transfer' && (
+              <div className="md:col-span-2 rounded-lg border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900">
+                🏦 <strong>Rekening Tujuan Event:</strong> {EVENT_BANK_TRANSFER_ACCOUNT.bankName}{' '}
+                <span className="font-mono font-bold">{EVENT_BANK_TRANSFER_ACCOUNT.accountNumber}</span>{' '}
+                (a/n {EVENT_BANK_TRANSFER_ACCOUNT.accountHolder})
+              </div>
+            )}
+
             {incomeForm.payment_method === 'qris' && !editingIncomeId && (
               <div className="md:col-span-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
                 ⚡ <strong>Pembayaran QRIS Otomatis:</strong> Setelah klik tombol simpan, kode QRIS resmi (+0,75% biaya admin ditanggung pembayar) akan dibuat dan diverifikasi otomatis oleh sistem saat lunas.
@@ -1736,6 +1829,16 @@ export default function EventFinance() {
                                 </button>
                               </>
                             )}
+                            {canCheckPendingQris(income) && (
+                              <button
+                                type="button"
+                                disabled={checkingQrisId === income.id}
+                                onClick={() => handleCheckPendingQrisRow(income)}
+                                className="inline-flex items-center gap-1 rounded bg-sky-600 hover:bg-sky-700 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
+                              >
+                                {checkingQrisId === income.id ? 'Mengecek...' : 'Cek Status'}
+                              </button>
+                            )}
                             {showResubmit && (
                               <button
                                 type="button"
@@ -1745,7 +1848,7 @@ export default function EventFinance() {
                                     amount: income.amount,
                                     category: income.category,
                                     description: cleanDesc,
-                                    payment_method: 'bank_transfer',
+                                    payment_method: income.payment_method === 'cash' ? 'cash' : 'bank_transfer',
                                   });
                                   setShowPayModal(true);
                                 }}
@@ -1754,7 +1857,17 @@ export default function EventFinance() {
                                 Kirim Ulang
                               </button>
                             )}
-                            {canManageFinance && (
+                            {canCancelIncome(income) && (
+                              <button
+                                type="button"
+                                disabled={cancellingId === income.id}
+                                onClick={() => handleCancelIncome(income)}
+                                className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-700 disabled:opacity-50"
+                              >
+                                {cancellingId === income.id ? 'Membatalkan...' : 'Batalkan'}
+                              </button>
+                            )}
+                            {canManageFinance && incStatus !== 'pending_qris' && (
                               <>
                                 <button
                                   type="button"

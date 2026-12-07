@@ -40,11 +40,11 @@ const events = [
     id: 'demo-event-c',
     event_code: 'EVT-DEMO-C',
     title: 'Rapat Internal Panitia (Privat)',
-    description: 'Event internal panitia yang laporan keuangannya belum dibuka untuk warga.',
+    description: 'Event internal panitia yang telah selesai dan laporan keuangannya belum dibuka untuk warga.',
     event_date: '2026-09-01T19:00:00+07:00',
     end_date: null,
     location: 'Club House',
-    status: 'active',
+    status: 'completed',
     documentation_url: '',
     has_house_target: false,
     house_target_amount: null,
@@ -263,16 +263,14 @@ const expenses = [
   },
 ];
 
+import { isEventOpenToWarga } from './dataHelpers.js';
+
 function activeEvent(event) {
   return !event.deleted_at;
 }
 
 function isOpenToWarga(event) {
-  return (
-    activeEvent(event)
-    && Boolean(event.is_finance_viewable_by_warga)
-    && (event.status === 'active' || event.status === 'completed')
-  );
+  return isEventOpenToWarga(event);
 }
 
 export function listDemoEvents({ role, profileId, includeDeleted = false } = {}) {
@@ -474,8 +472,18 @@ export function createDemoIncome(payload) {
   );
   const isDirectVerifier = isGlobalVerifier || isEventTreasurer;
 
-  if (!isDirectVerifier && payload.payment_method === 'cash') {
-    throw new Error('Hanya Bendahara Event, Bendahara Perumahan, atau Admin yang dapat mencatat pembayaran tunai.');
+  if (!['bank_transfer', 'cash', 'other'].includes(payload.payment_method)) {
+    throw new Error('Metode pembayaran tidak valid.');
+  }
+  if (!isDirectVerifier && !['bank_transfer', 'cash'].includes(payload.payment_method)) {
+    throw new Error('Warga/pengurus non-bendahara hanya dapat memilih metode Transfer Bank, QRIS, atau Tunai dengan bukti penyerahan.');
+  }
+  if (!isDirectVerifier && ['bank_transfer', 'cash'].includes(payload.payment_method) && !payload.receipt_file_name && !payload.receipt_file_url) {
+    throw new Error(
+      payload.payment_method === 'cash'
+        ? 'Bukti penyerahan uang tunai wajib diunggah.'
+        : 'Bukti transfer bank wajib diunggah.'
+    );
   }
 
   const resolvedStatus = isDirectVerifier ? 'verified' : 'pending_verification';

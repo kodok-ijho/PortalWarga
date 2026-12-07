@@ -24,7 +24,11 @@ import {
   formatRupiah,
   isBendaharaOrAbove,
 } from '../services/dataHelpers';
-import { parseIncomeVerificationStatus, stripStatusTags } from '../services/eventFinanceHelpers';
+import {
+  EVENT_BANK_TRANSFER_ACCOUNT,
+  parseIncomeVerificationStatus,
+  stripStatusTags,
+} from '../services/eventFinanceHelpers';
 import { AiOutlineCheck, AiOutlineClose, AiOutlineEye, AiOutlineClockCircle } from 'react-icons/ai';
 
 const EMPTY_FORM = {
@@ -109,6 +113,11 @@ export default function NonIplIncomes() {
   ), [access.events]);
 
   const canManageForm = form.scope === 'general' ? canManageGeneral : manageableEventIds.has(form.event_id);
+  const canSubmitForm =
+    !isReadOnly &&
+    role !== 'admin_viewer' &&
+    (isWarga || canManageForm || (role === 'pengurus' && form.scope === 'event'));
+  const requiresProofOnCreate = !(isStaff || (form.scope === 'event' && manageableEventIds.has(form.event_id)));
 
   // Submit Handler
   const submit = async (e) => {
@@ -122,9 +131,13 @@ export default function NonIplIncomes() {
       return;
     }
 
-    // Role Rule Guard: Warga only allowed bank_transfer or qris
-    if (isWarga && !['bank_transfer', 'qris'].includes(form.payment_method)) {
-      toast.error('Warga hanya dapat memilih metode Transfer Bank atau QRIS.');
+    // Role Rule Guard: Warga & Pengurus can submit Transfer, QRIS, or Cash (with proof) for Events
+    if (isWarga && form.scope !== 'event' && !['bank_transfer', 'qris'].includes(form.payment_method)) {
+      toast.error('Untuk donasi umum, warga dapat memilih metode Transfer Bank atau QRIS.');
+      return;
+    }
+    if (isWarga && form.scope === 'event' && !['bank_transfer', 'qris', 'cash'].includes(form.payment_method)) {
+      toast.error('Pilih metode Transfer Bank, QRIS, atau Tunai (dengan bukti serah terima).');
       return;
     }
 
@@ -180,8 +193,12 @@ export default function NonIplIncomes() {
         ? canManageGeneral
         : canVerifyEventIncome(role, selectedEventAssign?.assignment_role || null, { isReadOnly });
 
-    if (form.payment_method === 'bank_transfer' && !file && !editingId && !isDirectVerifier) {
-      toast.error('Wajib mengunggah foto / screenshot bukti transfer bank.');
+    if (['bank_transfer', 'cash'].includes(form.payment_method) && !file && !editingId && !isDirectVerifier) {
+      toast.error(
+        form.payment_method === 'cash'
+          ? 'Wajib mengunggah foto bukti penyerahan uang tunai.'
+          : 'Wajib mengunggah foto / screenshot bukti transfer bank.'
+      );
       return;
     }
 
@@ -207,7 +224,11 @@ export default function NonIplIncomes() {
         if (createdStatus === 'verified' || isDirectVerifier) {
           toast.success('Pemasukan non-IPL berhasil dicatat dan langsung terverifikasi.');
         } else {
-          toast.success('Bukti transfer berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.');
+          toast.success(
+            form.payment_method === 'cash'
+              ? 'Laporan pembayaran tunai berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.'
+              : 'Bukti transfer berhasil dikirim! Menunggu verifikasi Bendahara Event, Bendahara Perumahan, atau Admin.'
+          );
         }
       }
 
@@ -481,7 +502,18 @@ export default function NonIplIncomes() {
             <select
               className="pv-input mt-1"
               value={form.scope}
-              onChange={(e) => setForm({ ...form, scope: e.target.value, event_id: '' })}
+              onChange={(e) => {
+                const nextScope = e.target.value;
+                setForm((prev) => ({
+                  ...prev,
+                  scope: nextScope,
+                  event_id: '',
+                  payment_method:
+                    nextScope !== 'event' && !isStaff && prev.payment_method === 'cash'
+                      ? 'bank_transfer'
+                      : prev.payment_method,
+                }));
+              }}
             >
               <option value="general">Umum / Donasi Komplek Non-Event</option>
               <option value="event">Event / Kegiatan Tertentu</option>
@@ -551,33 +583,65 @@ export default function NonIplIncomes() {
               value={form.payment_method}
               onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
             >
-              {isStaff && <option value="cash">💵 Tunai / Cash (Langsung)</option>}
+              {(isStaff || form.scope === 'event') && <option value="cash">💵 Tunai / Cash {isStaff ? '(Langsung)' : '(Upload Bukti)'}</option>}
               <option value="bank_transfer">🏦 Transfer Bank (Manual)</option>
               <option value="qris">📱 QRIS Palm Village</option>
               {isStaff && <option value="other">Lainnya</option>}
             </select>
           </label>
 
-          {/* Detail Instruksi Metode untuk Warga */}
+          {/* Detail Instruksi Metode */}
           {form.payment_method === 'bank_transfer' && (
             <div className="md:col-span-2 rounded-xl bg-blue-50/70 p-4 border border-blue-200">
               <h4 className="text-xs font-bold uppercase tracking-wide text-blue-900 mb-1">
-                🏦 Instruksi Transfer Rekening Pengurus
+                🏦 {form.scope === 'event' ? 'Rekening Tujuan Patungan / Event' : 'Instruksi Transfer Rekening Pengurus'}
               </h4>
               <p className="text-xs text-blue-800 mb-2">
-                Silakan transfer ke rekening kas Palm Village:
-                <span className="block font-semibold mt-1">Bank BCA: 123-456-7890 (a/n Paguyuban Palm Village)</span>
+                {form.scope === 'event' ? (
+                  <>
+                    Silakan transfer khusus dana event/patungan ke (berbeda dengan rekening IPL):
+                    <span className="block font-semibold mt-1">
+                      {EVENT_BANK_TRANSFER_ACCOUNT.bankName}: {EVENT_BANK_TRANSFER_ACCOUNT.accountNumber} (a/n {EVENT_BANK_TRANSFER_ACCOUNT.accountHolder})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    Silakan transfer ke rekening kas resmi Paguyuban Palm Village (konfirmasi ke Bendahara bila memerlukan nomor rekening kas).
+                  </>
+                )}
               </p>
               <label className="block text-xs font-medium text-blue-900 mt-2">
-                Upload Foto / Screenshot Bukti Transfer <span className="text-red-500">*</span>
+                Upload Foto / Screenshot Bukti Transfer {requiresProofOnCreate && <span className="text-red-500">*</span>}
                 <input
                   className="pv-input mt-1 text-xs bg-white"
                   type="file"
                   accept="image/jpeg,image/png"
                   onChange={(e) => setFile(e.target.files?.[0] || null)}
-                  required={!editingId}
+                  required={!editingId && requiresProofOnCreate}
                 />
                 <span className="text-[11px] text-blue-600">Format: JPG, PNG. Maksimal 2MB.</span>
+              </label>
+            </div>
+          )}
+
+          {form.payment_method === 'cash' && requiresProofOnCreate && (
+            <div className="md:col-span-2 rounded-xl bg-emerald-50/70 p-4 border border-emerald-200">
+              <h4 className="text-xs font-bold uppercase tracking-wide text-emerald-900 mb-1">
+                💵 Lapor Penyerahan Tunai Event
+              </h4>
+              <p className="text-xs text-emerald-800 mb-2">
+                Unggah foto bukti penyerahan uang tunai / kuitansi ke pengurus atau panitia untuk diverifikasi Bendahara Event, Bendahara Perumahan, atau Admin.
+              </p>
+              <label className="block text-xs font-medium text-emerald-900 mt-2">
+                Upload Foto Bukti Penyerahan Tunai <span className="text-red-500">*</span>
+                <input
+                  className="pv-input mt-1 text-xs bg-white"
+                  type="file"
+                  accept="image/jpeg,image/png"
+                  onChange={(e) => setFile(e.target.files?.[0] || null)}
+                  required={!editingId && requiresProofOnCreate}
+                />
+                <span className="text-[11px] text-emerald-700">Format: JPG, PNG. Maksimal 2MB.</span>
               </label>
             </div>
           )}
@@ -635,7 +699,7 @@ export default function NonIplIncomes() {
             <button
               className="pv-btn-primary px-6"
               type="submit"
-              disabled={submitting || (!isWarga && !canManageForm)}
+              disabled={submitting || !canSubmitForm}
             >
               {submitting
                 ? 'Memproses...'
@@ -643,11 +707,13 @@ export default function NonIplIncomes() {
                 ? 'Simpan Perubahan'
                 : form.payment_method === 'qris'
                 ? '💳 Buka Pembayaran QRIS →'
-                : isWarga
-                ? 'Kirim Bukti Transfer'
+                : requiresProofOnCreate
+                ? form.payment_method === 'cash'
+                  ? 'Kirim Bukti Tunai'
+                  : 'Kirim Bukti Transfer'
                 : 'Simpan Pemasukan'}
             </button>
-            {!isWarga && !canManageForm && (
+            {!canSubmitForm && (
               <span className="text-xs text-red-500">
                 Akun Anda tidak memiliki hak kelola finance pada scope ini.
               </span>

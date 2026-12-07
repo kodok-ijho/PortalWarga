@@ -155,7 +155,7 @@ const paymentId = String(webhook.body?.payment_id || '').trim();
 const incomeId = String(webhook.body?.income_id || '').trim();
 const parentOrderId = String(webhook.body?.parent_order_id || webhook.body?.qris_order_id || '').trim();
 const now = new Date().toISOString();
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 if (incomeId || parentOrderId) {
   if (incomeId && !uuid.test(incomeId)) {
     return [{ json: { requestValid: false, statusCode: 400, response: { ok: false, data: null, error: { code: 'INVALID_INCOME_ID', message: 'income_id wajib berupa UUID valid.', details: {} }, meta: { request_id: auth.request_id, timestamp: now } } } }];
@@ -175,7 +175,7 @@ const isEventCancelBranch = ifElse({ version: 2.3, config: { name: 'Is Event Inc
 const fetchEventIncome = node({
   type: 'n8n-nodes-base.supabase', version: 1,
   config: {
-    name: 'Fetch Event Income', position: [2960, 140], alwaysOutputData: true,
+    name: 'Fetch Event Income', position: [2960, 140], alwaysOutputData: true, executeOnce: true,
     parameters: {
       resource: 'row', operation: 'getAll', tableId: 'non_ipl_incomes', returnAll: false, limit: 1,
       filterType: 'manual', matchType: 'allFilters',
@@ -185,22 +185,61 @@ const fetchEventIncome = node({
   },
 });
 
+const fetchCancelUnits = node({
+  type: 'n8n-nodes-base.supabase', version: 1,
+  config: {
+    name: 'Fetch Units', position: [3060, 140], alwaysOutputData: true, executeOnce: true,
+    parameters: { resource: 'row', operation: 'getAll', tableId: 'units', returnAll: true, filterType: 'none' },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
+const fetchCancelProfiles = node({
+  type: 'n8n-nodes-base.supabase', version: 1,
+  config: {
+    name: 'Fetch Approved Profiles', position: [3140, 140], alwaysOutputData: true, executeOnce: true,
+    parameters: {
+      resource: 'row', operation: 'getAll', tableId: 'profiles', returnAll: true,
+      filterType: 'manual', matchType: 'allFilters',
+      filters: { conditions: [{ keyName: 'approval_status', condition: 'eq', keyValue: 'approved' }] },
+    },
+    credentials: { supabaseApi: newCredential('PV Supabase Service Role') },
+  },
+});
+
 const validateEventCancellation = node({
   type: 'n8n-nodes-base.code', version: 2,
   config: {
-    name: 'Validate Event Cancellation', position: [3220, 140],
+    name: 'Validate Event Cancellation', position: [3260, 140],
     parameters: {
       mode: 'runOnceForAllItems', language: 'javaScript',
-      jsCode: `const income = $input.first()?.json ?? {};
+      jsCode: `const income = $items('Fetch Event Income', 0, 0)?.[0]?.json ?? {};
 const request = $items('Normalize Cancel Request', 0, 0)?.[0]?.json ?? {};
 const actor = request.actor ?? {};
+const units = $items('Fetch Units', 0, 0).map(i => i.json || {}).filter(u => u.id);
+const profiles = $items('Fetch Approved Profiles', 0, 0).map(i => i.json || {}).filter(p => p.id);
 const now = new Date().toISOString();
 const failure = (statusCode, code, message, details = {}) => ({ cancellationAllowed: false, statusCode, response: { ok: false, data: null, error: { code, message, details }, meta: { request_id: request.request_id, timestamp: now } } });
 if (!income.id || income.deleted_at) return [{ json: failure(404, 'INCOME_NOT_FOUND', 'Transaksi pemasukan event tidak ditemukan.') }];
 if (!['pending_qris', 'pending_verification', 'rejected'].includes(income.status)) return [{ json: failure(409, 'INVALID_STATUS', 'Hanya transaksi pending QRIS, menunggu verifikasi, atau ditolak yang dapat dibatalkan.', { current_status: income.status }) }];
+const actorEmail = String(actor.email || '').trim().toLowerCase();
+const accessibleUnitIds = new Set();
+if (actor.unit_id != null && actor.unit_id !== '') accessibleUnitIds.add(Number(actor.unit_id));
+for (const u of units) {
+  if (actor.id && u.owner_id && String(u.owner_id) === String(actor.id)) accessibleUnitIds.add(Number(u.id));
+}
+for (const p of profiles) {
+  if (!p || p.unit_id == null || p.unit_id === '' || p.approval_status === 'rejected') continue;
+  const isActiveResident = p.is_active !== false;
+  const isOwnerRole = String(p.occupancy_status || '').startsWith('owner_');
+  if (!isActiveResident && !isOwnerRole) continue;
+  const pEmail = String(p.email || '').trim().toLowerCase();
+  if ((actor.id && String(p.id) === String(actor.id)) || (actorEmail && pEmail === actorEmail)) accessibleUnitIds.add(Number(p.unit_id));
+}
 const isGlobalStaff = ['bendahara', 'admin'].includes(actor.role);
 const isOwner = income.recorded_by && String(income.recorded_by) === String(actor.id);
-if (!isGlobalStaff && !isOwner) return [{ json: failure(403, 'FORBIDDEN_INCOME', 'Anda tidak berhak membatalkan transaksi ini.') }];
+const isUnitMember = income.unit_id != null && accessibleUnitIds.has(Number(income.unit_id));
+if (!isGlobalStaff && !isOwner && !isUnitMember) return [{ json: failure(403, 'FORBIDDEN_INCOME', 'Anda tidak berhak membatalkan transaksi ini.') }];
 return [{ json: { cancellationAllowed: true, income, actor, request_id: request.request_id } }];`,
     },
   },
@@ -410,6 +449,8 @@ export default workflow('pv-api-payments-cancel', 'PV API - Payments Cancel')
               .to(requestValid
                 .onTrue(isEventCancelBranch
                   .onTrue(fetchEventIncome
+                    .to(fetchCancelUnits)
+                    .to(fetchCancelProfiles)
                     .to(validateEventCancellation)
                     .to(eventCancelAllowed
                       .onTrue(cancelEventIncome.to(buildEventAudit).to(insertEventAudit).to(buildEventSuccess).to(respondSuccess))

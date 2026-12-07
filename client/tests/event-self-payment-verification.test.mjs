@@ -39,9 +39,10 @@ const privateActiveEvent = { id: 'e2', status: 'active', is_finance_viewable_by_
 const completedOpenEvent = { id: 'e3', status: 'completed', is_finance_viewable_by_warga: true, deleted_at: null };
 const draftOpenEvent = { id: 'e4', status: 'draft', is_finance_viewable_by_warga: true, deleted_at: null };
 
-// Warga can self-pay ONLY on active + public viewable events
+// Every active event is automatically open to warga/pengurus/bendahara/admin regardless of is_finance_viewable_by_warga
 assert.equal(canSelfPayEvent('warga', openActiveEvent), true);
-assert.equal(canSelfPayEvent('warga', privateActiveEvent), false);
+assert.equal(canSelfPayEvent('warga', privateActiveEvent), true);
+assert.equal(canSelfPayEvent('pengurus', privateActiveEvent), true);
 assert.equal(canSelfPayEvent('warga', completedOpenEvent), false);
 assert.equal(canSelfPayEvent('warga', draftOpenEvent), false);
 
@@ -52,7 +53,7 @@ assert.equal(canSelfPayEvent('admin', privateActiveEvent), true);
 assert.equal(canSelfPayEvent('admin_viewer', openActiveEvent, { isReadOnly: true, qrisEnabled: true }), true);
 assert.equal(canSelfPayEvent('admin_viewer', openActiveEvent, { isReadOnly: true, qrisEnabled: false }), false);
 
-// Who can auto-verify manual reports AND verify incoming warga transfers?
+// Who can auto-verify manual reports AND verify incoming warga transfers/cash?
 // Rule: ONLY Bendahara Event (of that event), Bendahara Perumahan, and Admin!
 assert.equal(canVerifyEventIncome('warga', null), false);
 assert.equal(canVerifyEventIncome('warga', 'event_leader'), false);
@@ -66,14 +67,14 @@ assert.equal(canVerifyEventIncome('admin', null), true);
 assert.equal(canVerifyEventIncome('admin_viewer', 'event_treasurer'), false);
 assert.equal(canDirectVerifyEventIncome('admin', null, { isReadOnly: true }), false);
 
-// Payment method availability
+// Payment method availability: both warga & pengurus have Transfer Bank, QRIS, and Tunai (proof required -> pending_verification)
 assert.deepEqual(
   getEventPaymentMethodAvailability('warga', null, { qrisEnabled: true }),
-  { canCash: false, canTransfer: true, canQris: true, isAutoVerifiedManual: false }
+  { canCash: true, canTransfer: true, canQris: true, isAutoVerifiedManual: false }
 );
 assert.deepEqual(
   getEventPaymentMethodAvailability('pengurus', 'event_leader', { qrisEnabled: true }),
-  { canCash: false, canTransfer: true, canQris: true, isAutoVerifiedManual: false }
+  { canCash: true, canTransfer: true, canQris: true, isAutoVerifiedManual: false }
 );
 assert.deepEqual(
   getEventPaymentMethodAvailability('warga', 'event_treasurer', { qrisEnabled: true }),
@@ -188,7 +189,7 @@ assert.throws(
   /checkout QRIS/i
 );
 
-// 3b. Warga cannot submit cash
+// 3b. Warga & Pengurus must attach proof for bank_transfer & cash, and enter pending_verification
 assert.throws(
   () =>
     createDemoIncome({
@@ -200,12 +201,47 @@ assert.throws(
       source_name: 'Siti Rahayu - A no 02',
       amount: 150000,
       payment_method: 'cash',
-      description: 'Cash attempt',
+      description: 'Cash without proof',
       role: 'warga',
       recorded_by: 'demo-warga',
     }),
-  /Bendahara/i
+  /Bukti penyerahan uang tunai wajib/i
 );
+assert.throws(
+  () =>
+    createDemoIncome({
+      scope: 'event',
+      event_id: flowEvent.id,
+      unit_id: 2,
+      income_date: '2026-09-01',
+      category: 'Iuran Event',
+      source_name: 'Siti Rahayu - A no 02',
+      amount: 150000,
+      payment_method: 'bank_transfer',
+      description: 'Transfer without proof',
+      role: 'pengurus',
+      recorded_by: 'demo-pengurus',
+    }),
+  /Bukti transfer bank wajib/i
+);
+
+const pengurusCashPending = createDemoIncome({
+  scope: 'event',
+  event_id: flowEvent.id,
+  unit_id: 2,
+  income_date: '2026-09-01',
+  category: 'Iuran Event',
+  source_name: 'Siti Rahayu - A no 02',
+  amount: 50000,
+  payment_method: 'cash',
+  description: 'Tunai diserahkan ke panitia',
+  receipt_file_name: 'serah_terima_tunai.jpg',
+  role: 'pengurus',
+  recorded_by: 'demo-pengurus',
+});
+assert.equal(pengurusCashPending.status, 'pending_verification');
+const cancelPendingCash = cancelDemoEventQrisOrder({ income_id: pengurusCashPending.id });
+assert.equal(cancelPendingCash.status, 'cancelled');
 
 // 3c. Warga bank_transfer -> pending_verification -> approve -> verified
 const wargaPending = createDemoIncome({
@@ -352,6 +388,8 @@ for (const expected of [
   'INCOME_REJECTION_REASON_REQUIRED',
   'non_ipl_incomes_select_scoped',
   'non_ipl_incomes_insert_scoped',
+  "payment_method in ('bank_transfer', 'cash')",
+  "notify pgrst, 'reload schema'",
 ]) {
   assert.ok(migrationSql.includes(expected), `Migration must include: ${expected}`);
 }
@@ -365,10 +403,21 @@ for (const expected of [
   "isEventTreasurer = myEventAssignment?.assignment_role === 'event_treasurer'",
   'FORBIDDEN_UNIT',
   'PROOF_REQUIRED',
+  "['bank_transfer', 'cash'].includes(paymentMethod)",
+  'DRIVE_UPLOAD_FAILED',
   "resolvedStatus = isDirectVerifier ? 'verified' : 'pending_verification'",
 ]) {
   assert.ok(createWorkflow.includes(expected), `incomes/create workflow must enforce: ${expected}`);
 }
+
+const reportWorkflow = await readFile(
+  path.join(repoRoot, 'docs/production/n8n-workflows/pv-api-reports-event-finance.workflow.js'),
+  'utf8'
+);
+assert.ok(
+  reportWorkflow.includes("eventStatus === 'active'") && reportWorkflow.includes('accessibleUnitIdSet'),
+  'reports/event-finance workflow must open active events automatically and scope pending_qris/rejected by accessibleUnitIdSet'
+);
 
 const verifyWorkflow = await readFile(
   path.join(repoRoot, 'docs/production/n8n-workflows/pv-api-incomes-verify.workflow.js'),
@@ -390,13 +439,31 @@ const dokuWebhook = await readFile(
 );
 assert.ok(dokuWebhook.includes('EVT-QRIS-') && dokuWebhook.includes('income.qris_verified'));
 
-const nonIplJsx = await readFile(
-  path.join(repoRoot, 'client/src/pages/NonIplIncomes.jsx'),
-  'utf8'
-);
+const [nonIplJsx, paymentModalJsx, eventFinanceJsx] = await Promise.all([
+  readFile(path.join(repoRoot, 'client/src/pages/NonIplIncomes.jsx'), 'utf8'),
+  readFile(path.join(repoRoot, 'client/src/components/EventPaymentModal.jsx'), 'utf8'),
+  readFile(path.join(repoRoot, 'client/src/pages/EventFinance.jsx'), 'utf8'),
+]);
 assert.ok(
   nonIplJsx.includes('verifyQrisPayment') && nonIplJsx.includes('cancelEventQrisPayment'),
   'NonIplIncomes must verify QRIS via server inquiry rather than auto-inserting income'
+);
+assert.equal(
+  nonIplJsx.includes('123-456-7890'),
+  false,
+  'NonIplIncomes must not display dummy 123-456-7890 bank account'
+);
+assert.ok(
+  paymentModalJsx.includes('EVENT_BANK_TRANSFER_ACCOUNT')
+    && eventFinanceJsx.includes('EVENT_BANK_TRANSFER_ACCOUNT')
+    && nonIplJsx.includes('EVENT_BANK_TRANSFER_ACCOUNT'),
+  'Event payment views must reference shared EVENT_BANK_TRANSFER_ACCOUNT (BCA 1673206291 a/n Dhani Yudhiantoro)'
+);
+assert.ok(
+  eventFinanceJsx.includes('handleCancelIncome')
+    && eventFinanceJsx.includes('handleCheckPendingQrisRow')
+    && eventFinanceJsx.includes('fetchQrisSettings'),
+  'EventFinance must use fetchQrisSettings and expose cancel & QRIS status actions'
 );
 
 const reportsJsx = await readFile(

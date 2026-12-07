@@ -163,7 +163,7 @@ create unique index if not exists
   on public.non_ipl_incomes(qris_order_id)
   where qris_order_id is not null;
 
-/* Helper RLS: cek unit hunian/milik actor pada profiles */
+/* Helper RLS: cek unit hunian/milik actor pada profiles (termasuk profil owner dengan email sama) */
 create or replace function public.user_owns_or_occupies_unit
   (p_unit_id bigint)
 returns boolean
@@ -176,11 +176,34 @@ as $$
     p_unit_id is not null
     and exists (
       select 1
-      from public.profiles p
-      where p.id = public.current_profile_id()
-        and p.is_active = true
-        and p.approval_status = 'approved'
-        and p.unit_id = p_unit_id
+      from public.profiles actor_p
+      where actor_p.id = public.current_profile_id()
+        and actor_p.is_active = true
+        and actor_p.approval_status = 'approved'
+        and (
+          actor_p.unit_id = p_unit_id
+          or exists (
+            select 1
+            from public.profiles linked_p
+            where linked_p.unit_id = p_unit_id
+              and linked_p.approval_status <> 'rejected'
+              and (
+                linked_p.is_active = true
+                or coalesce(
+                  linked_p.occupancy_status::text,
+                  ''
+                ) like 'owner_%'
+              )
+              and (
+                linked_p.id = actor_p.id
+                or (
+                  nullif(btrim(actor_p.email), '') is not null
+                  and lower(btrim(linked_p.email))
+                    = lower(btrim(actor_p.email))
+                )
+              )
+          )
+        )
     );
 $$;
 
@@ -188,6 +211,54 @@ revoke all on function
   public.user_owns_or_occupies_unit(bigint) from public;
 grant execute on function
   public.user_owns_or_occupies_unit(bigint)
+  to authenticated;
+
+/* Setiap event active otomatis terbuka ke warga; event completed ikuti is_finance_viewable_by_warga */
+create or replace function public.can_view_event_finance(p_event_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.events e
+    where e.id = p_event_id
+      and (
+        public.current_role() in ('admin', 'bendahara')
+        or exists (
+          select 1
+          from public.event_members em
+          where em.event_id = e.id
+            and em.profile_id = public.current_profile_id()
+            and em.revoked_at is null
+        )
+        or (
+          e.deleted_at is null
+          and (
+            e.status = 'active'
+            or (
+              e.status = 'completed'
+              and e.is_finance_viewable_by_warga = true
+            )
+          )
+          and exists (
+            select 1
+            from public.profiles p
+            where p.id = public.current_profile_id()
+              and p.is_active = true
+              and p.approval_status = 'approved'
+          )
+        )
+      )
+  );
+$$;
+
+revoke all on function
+  public.can_view_event_finance(uuid) from public;
+grant execute on function
+  public.can_view_event_finance(uuid)
   to authenticated;
 
 /* Trigger integritas verifikasi event & non-IPL */
@@ -240,7 +311,7 @@ begin
       tg_op = 'UPDATE'
       and old.qris_order_id is null
       and old.created_at
-        < '2026-12-02T00:00:00Z'::timestamptz
+        < '2026-12-10T00:00:00Z'::timestamptz
     ) then
       raise exception using
         errcode = 'P0001',
@@ -313,6 +384,13 @@ using (
         )
         or recorded_by = public.current_profile_id()
         or (
+          unit_id is not null
+          and public.user_owns_or_occupies_unit(unit_id)
+          and status in (
+            'verified', 'pending_verification', 'pending_qris', 'rejected'
+          )
+        )
+        or (
           public.can_view_event_finance(event_id)
           and status in (
             'verified', 'pending_verification'
@@ -338,7 +416,7 @@ with check (
   )
   or (
     scope = 'event'
-    and payment_method = 'bank_transfer'
+    and payment_method in ('bank_transfer', 'cash')
     and status = 'pending_verification'
     and recorded_by = public.current_profile_id()
     and unit_id is not null
@@ -349,7 +427,6 @@ with check (
       where e.id = event_id
         and e.deleted_at is null
         and e.status = 'active'
-        and e.is_finance_viewable_by_warga = true
     )
     and exists (
       select 1
@@ -362,3 +439,5 @@ with check (
 );
 
 commit;
+
+notify pgrst, 'reload schema';

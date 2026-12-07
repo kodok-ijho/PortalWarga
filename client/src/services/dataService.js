@@ -397,6 +397,29 @@ export async function importResidentsCSV(token, residents, mode = 'upsert') {
 // SETTINGS
 // =====================================================================
 
+export async function fetchQrisSettings(token) {
+  if (IS_DEMO) {
+    const mock = await getMockData();
+    return {
+      qris_enabled: mock.mockSettings?.qris_enabled ?? true,
+      qris_provider: String(mock.mockSettings?.qris_provider || 'doku').toLowerCase(),
+    };
+  }
+  try {
+    const qris = await portalApiPost('/settings/qris/get', { token });
+    return {
+      qris_enabled: qris?.qris_enabled ?? qris?.enabled ?? true,
+      qris_provider: String(qris?.qris_provider || qris?.provider || 'doku').toLowerCase(),
+    };
+  } catch (error) {
+    console.warn('Failed to load QRIS settings; using safe defaults.', error);
+    return {
+      qris_enabled: true,
+      qris_provider: 'doku',
+    };
+  }
+}
+
 export async function fetchSettings(token) {
   if (IS_DEMO) {
     const mock = await getMockData();
